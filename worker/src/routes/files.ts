@@ -1,4 +1,5 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { accepts } from "hono/accepts";
 import { getCookie } from "hono/cookie";
 import type { Env, UserPayload } from "../types";
 import { authOptional } from "../middleware/auth";
@@ -20,6 +21,54 @@ const UNSAFE_MIME_TYPES = new Set([
   "image/svg+xml",
   "application/xhtml+xml",
 ]);
+
+const attachmentErrors = {
+  401: { error: "Authentication required", zh: "请登录有访问权限的账号后重试。", en: "Sign in with an account that has access and try again." },
+  403: { error: "Permission denied", zh: "当前账号没有访问此附件的权限。", en: "Your account does not have access to this attachment." },
+  404: { error: "Attachment not found", zh: "附件不存在或当前账号无权查看。", en: "The attachment may be unavailable or you may not have access." },
+};
+
+function attachmentError(c: Context<FileApp>, status: 401 | 403 | 404) {
+  c.header("Cache-Control", "private, no-store");
+  c.header("Vary", "Accept, Accept-Language", { append: true });
+  const error = attachmentErrors[status];
+  const format = accepts(c, {
+    header: "Accept",
+    supports: ["text/html", "application/json"],
+    default: "application/json",
+    match: (values, options) => values.find(({ type, q }) => q > 0 && options.supports.includes(type))?.type ?? options.default,
+  });
+  if (format !== "text/html") return c.json({ error: error.error }, status);
+
+  const language = accepts(c, {
+    header: "Accept-Language",
+    supports: ["zh", "en"],
+    default: "en",
+    match: (values, options) => values
+      .filter(({ q }) => q > 0)
+      .map(({ type }) => type.toLowerCase().split("-")[0])
+      .find((type) => options.supports.includes(type)) ?? options.default,
+  });
+  const chinese = language === "zh";
+  const title = chinese ? "无法访问附件" : "Unable to access attachment";
+  const description = chinese ? error.zh : error.en;
+  c.header("Content-Language", chinese ? "zh-Hans" : "en");
+  c.header("X-Content-Type-Options", "nosniff");
+  return c.html(`<!doctype html>
+<html lang="${chinese ? "zh-Hans" : "en"}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${title}</title>
+</head>
+<body>
+  <main>
+    <h1>${title}</h1>
+    <p>${description}</p>
+  </main>
+</body>
+</html>`, status);
+}
 
 function parseRangeHeader(rangeHeader: string | undefined, totalSize: number) {
   if (!rangeHeader || totalSize <= 0) {
@@ -106,22 +155,20 @@ async function hasValidShareTokenForAttachment(db: D1Database, token: string | u
 }
 
 // Serve attachment file
-fileRoutes.get("/attachments/:uid/:filename", authOptional, async (c) => {
+fileRoutes.on("GET", ["/attachments/:uid", "/attachments/:uid/:filename"], authOptional, async (c) => {
   const uid = c.req.param("uid");
 
   const att = await c.env.DB.prepare(
     "SELECT * FROM attachment WHERE uid = ?"
   ).bind(uid).first<AttachmentRow>();
 
-  if (!att) return c.notFound();
+  if (!att) return attachmentError(c, 404);
 
   const hasShareAccess = await hasValidShareTokenForAttachment(c.env.DB, c.req.query("share_token") || c.req.query("shareToken"), att.memo_id);
 
   const user = await resolveUserFromRequest(c);
   const denied = await getAttachmentReadDeniedStatus(c.env.DB, att, user, hasShareAccess);
-  if (denied) {
-    return c.json({ error: denied === 401 ? "Authentication required" : denied === 404 ? "Attachment not found" : "Permission denied" }, denied);
-  }
+  if (denied) return attachmentError(c, denied);
   const memo = att.memo_id ? await memoDB.getMemoById(c.env.DB, att.memo_id) : null;
   const publicAccess = memo?.row_status === "NORMAL" && memo.visibility === "PUBLIC" && await memoDB.allowsAnonymousMemoAccess(c.env.DB);
   const cacheControl = publicAccess && !hasShareAccess ? "public, no-cache" : "private, no-store";
@@ -129,9 +176,9 @@ fileRoutes.get("/attachments/:uid/:filename", authOptional, async (c) => {
   if (att.storage_type === "EXTERNAL") {
     try {
       const target = new URL(att.reference);
-      return target.protocol === "http:" || target.protocol === "https:" ? Response.redirect(target.href, 302) : c.notFound();
+      return target.protocol === "http:" || target.protocol === "https:" ? Response.redirect(target.href, 302) : attachmentError(c, 404);
     } catch {
-      return c.notFound();
+      return attachmentError(c, 404);
     }
   }
 
@@ -143,16 +190,14 @@ fileRoutes.get("/attachments/:uid/:filename", authOptional, async (c) => {
       return c.json({ error: "Attachment does not have a motion clip" }, 400);
     }
     const start = payload.motionVideoStart ?? (await detectAndroidMotionPhoto(c.env.BUCKET, att.reference, att.size))?.videoStart;
-    if (!Number.isSafeInteger(start) || start < 2 || start >= att.size) return c.notFound();
+    if (!Number.isSafeInteger(start) || start < 2 || start >= att.size) return attachmentError(c, 404);
     offset = start;
   }
   const size = att.size - offset;
   const range = parseRangeHeader(c.req.header("Range"), size);
   const r2Range = range ? { offset: offset + range.start, length: range.length } : offset ? { offset, length: size } : undefined;
   const r2Object = await c.env.BUCKET.get(att.reference, r2Range ? { range: r2Range } : undefined);
-  if (!r2Object) {
-    return c.notFound();
-  }
+  if (!r2Object) return attachmentError(c, 404);
 
   let contentType = wantsMotion ? "video/mp4" : att.type || "application/octet-stream";
   if (UNSAFE_MIME_TYPES.has(contentType.split(";")[0].trim().toLowerCase())) {
