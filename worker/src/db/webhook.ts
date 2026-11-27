@@ -5,6 +5,7 @@ export interface WebhookRow {
   updated_ts: number;
   url: string;
   display_name: string;
+  signing_secret: string;
 }
 
 export async function listWebhooksByCreatorId(
@@ -27,13 +28,13 @@ export async function getWebhookById(
 
 export async function createWebhook(
   db: D1Database,
-  data: { creatorId: number; url: string; displayName: string }
+  data: { creatorId: number; url: string; displayName: string; signingSecret?: string }
 ): Promise<WebhookRow> {
   const result = await db
     .prepare(
-      "INSERT INTO webhook (creator_id, url, display_name) VALUES (?, ?, ?) RETURNING *"
+      "INSERT INTO webhook (creator_id, url, display_name, signing_secret) VALUES (?, ?, ?, ?) RETURNING *"
     )
-    .bind(data.creatorId, data.url, data.displayName)
+    .bind(data.creatorId, data.url, data.displayName, data.signingSecret ?? "")
     .first<WebhookRow>();
   return result!;
 }
@@ -41,7 +42,7 @@ export async function createWebhook(
 export async function updateWebhook(
   db: D1Database,
   id: number,
-  data: Partial<{ url: string; display_name: string }>
+  data: Partial<{ url: string; display_name: string; signing_secret: string }>
 ): Promise<WebhookRow | null> {
   const fields: string[] = [];
   const values: (string | number)[] = [];

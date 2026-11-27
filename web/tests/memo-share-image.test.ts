@@ -1,17 +1,23 @@
-import { create } from "@bufbuild/protobuf";
-import { describe, expect, it } from "vitest";
+import { create, type MessageInitShape } from "@bufbuild/protobuf";
+import { toBlob } from "html-to-image";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildMemoShareImageFileName,
+  createMemoShareImageBlob,
   getMemoShareDialogWidth,
   getMemoSharePreviewAvatarUrl,
   getMemoSharePreviewWidth,
   getMemoShareRenderWidth,
 } from "@/components/MemoActionMenu/memoShareImage";
 import { buildMemoShareImagePreviewModel } from "@/components/MemoActionMenu/memoShareImagePreviewModel";
-import { AttachmentSchema, type Attachment } from "@/types/proto/api/v1/attachment_service_pb";
-import { MemoSchema, type Memo } from "@/types/proto/api/v1/memo_service_pb";
+import { AttachmentSchema } from "@/types/proto/api/attachment_service_pb";
+import { type Memo, MemoSchema } from "@/types/proto/api/memo_service_pb";
 
-const buildMemo = (overrides: Partial<Memo> = {}) =>
+vi.mock("html-to-image", () => ({
+  toBlob: vi.fn(),
+}));
+
+const buildMemo = (overrides: MessageInitShape<typeof MemoSchema> = {}) =>
   create(MemoSchema, {
     name: "memos/test",
     content: "hello",
@@ -20,7 +26,7 @@ const buildMemo = (overrides: Partial<Memo> = {}) =>
     ...overrides,
   });
 
-const buildAttachment = (overrides: Partial<Attachment>) =>
+const buildAttachment = (overrides: MessageInitShape<typeof AttachmentSchema>) =>
   create(AttachmentSchema, {
     name: "attachments/test",
     filename: "test.bin",
@@ -82,6 +88,18 @@ describe("memo share image preview model", () => {
     expect(model.footerBadges).toEqual([]);
   });
 
+  it("does not repeat a managed inline image in the media grid", () => {
+    const memo = buildMemo({
+      content: "![image](/file/attachments/image)",
+      attachments: [buildAttachment({ name: "attachments/image", filename: "image.png", type: "image/png" })],
+    });
+
+    const model = buildPreviewModel(memo);
+
+    expect(model.visualItems).toEqual([]);
+    expect(model.footerBadges).toEqual([]);
+  });
+
   it("counts mixed visual and non-visual attachments in the summary", () => {
     const memo = buildMemo({
       attachments: [
@@ -106,6 +124,10 @@ describe("memo share image preview model", () => {
 });
 
 describe("memo share image utilities", () => {
+  beforeEach(() => {
+    vi.mocked(toBlob).mockResolvedValue(new Blob(["preview"], { type: "image/png" }));
+  });
+
   it("builds filenames from memo resource names", () => {
     expect(buildMemoShareImageFileName("memos/abc123")).toBe("memo-abc123.png");
     expect(buildMemoShareImageFileName("")).toBe("memo-memo.png");
@@ -130,5 +152,28 @@ describe("memo share image utilities", () => {
     expect(getMemoSharePreviewAvatarUrl("/avatars/a.png")).toBe("/avatars/a.png");
     expect(getMemoSharePreviewAvatarUrl("data:image/png;base64,abc")).toBe("data:image/png;base64,abc");
     expect(getMemoSharePreviewAvatarUrl("https://example.com/avatar.png")).toBeUndefined();
+  });
+
+  it("promotes lazy images and stops waiting after the asset timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const preview = document.createElement("div");
+      const image = document.createElement("img");
+      image.loading = "lazy";
+      Object.defineProperty(image, "complete", { configurable: true, value: false });
+      preview.appendChild(image);
+
+      const renderPromise = createMemoShareImageBlob(preview);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(image.loading).toBe("eager");
+      expect(toBlob).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(5000);
+      await expect(renderPromise).resolves.toBeInstanceOf(Blob);
+      expect(toBlob).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

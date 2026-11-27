@@ -1,26 +1,105 @@
 import { Code, ConnectError } from "@connectrpc/connect";
 import { ArrowUpLeftFromCircleIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo as useReactMemo, useRef, useState } from "react";
 import { Link, Navigate, useLocation, useParams } from "react-router-dom";
-import MemoCommentSection from "@/components/MemoCommentSection";
-import { MentionResolutionProvider } from "@/components/MemoContent/MentionResolutionContext";
-import { MemoDetailSidebar, MemoDetailSidebarDrawer } from "@/components/MemoDetailSidebar";
-import MemoView from "@/components/MemoView/MemoView";
-import MobileHeader from "@/components/MobileHeader";
-import { memoNamePrefix } from "@/helpers/resource-names";
-import useMediaQuery from "@/hooks/useMediaQuery";
+import MemoCommentSection, { type MemoCommentSectionHandle } from "@/components/MemoCommentSection";
+import MemoParentPlaceholder, { type MemoParentStatus } from "@/components/MemoParentPlaceholder";
+import MemoView, { type MemoViewHandle } from "@/components/MemoView";
+import { createMemoNavigationState, resolveMemoDetailOrigin } from "@/components/MemoView/navigation";
+import { useAppSidebar } from "@/contexts/AppSidebarContext";
+import { useAuth } from "@/contexts/AuthContext";
+import { useInstance } from "@/contexts/InstanceContext";
+import { MentionResolutionProvider } from "@/contexts/MentionResolutionContext";
 import useMemoDetailError from "@/hooks/useMemoDetailError";
-import { useMemo, useMemoComments } from "@/hooks/useMemoQueries";
+import { useInfiniteMemoComments, useMemo } from "@/hooks/useMemoQueries";
 import { useSharedMemo, withShareAttachmentLinks } from "@/hooks/useMemoShareQueries";
-import { cn } from "@/lib/utils";
-import type { Attachment } from "@/types/proto/api/v1/attachment_service_pb";
+import { LEGACY_MEMO_COMMENTS_ANCHOR_ID, MEMO_COMMENTS_ANCHOR_ID } from "@/lib/memo-comments";
+import { memoNamePrefix } from "@/lib/resource-names";
+import { isMemoBlurred } from "@/lib/tag";
+import { ROUTES } from "@/router/routes";
+import type { Attachment } from "@/types/proto/api/attachment_service_pb";
+import { State } from "@/types/proto/api/common_pb";
+import type { Memo } from "@/types/proto/api/memo_service_pb";
+import { useTranslate } from "@/utils/i18n";
+import { findMemoAnchorTarget } from "@/utils/markdown-manipulation";
+
+const MemoSidebarRegistration = ({
+  memo,
+  parentMemo,
+  parentStatus,
+  onParentRetry,
+  from,
+  commentCount,
+  readonly,
+  contentHidden,
+  onEdit,
+  onCommentsOpen,
+  onCommentCreate,
+  onShareImageOpen,
+}: {
+  memo: Memo;
+  parentMemo?: Memo;
+  parentStatus?: MemoParentStatus;
+  onParentRetry?: () => void;
+  from: string;
+  commentCount?: number;
+  readonly: boolean;
+  contentHidden: boolean;
+  onEdit: () => void;
+  onCommentsOpen: () => void;
+  onCommentCreate: () => void;
+  onShareImageOpen: () => void;
+}) => {
+  const { setMemoDetail } = useAppSidebar();
+
+  useEffect(() => {
+    setMemoDetail({
+      memo,
+      parentMemo,
+      parentStatus,
+      onParentRetry,
+      from,
+      commentCount,
+      readonly,
+      contentHidden,
+      onEdit,
+      onCommentsOpen,
+      onCommentCreate,
+      onShareImageOpen,
+    });
+  }, [
+    commentCount,
+    contentHidden,
+    from,
+    memo,
+    onCommentCreate,
+    onCommentsOpen,
+    onEdit,
+    onShareImageOpen,
+    parentMemo,
+    parentStatus,
+    onParentRetry,
+    readonly,
+    setMemoDetail,
+  ]);
+
+  useEffect(() => () => setMemoDetail(undefined), [setMemoDetail]);
+
+  return null;
+};
 
 const MemoDetail = () => {
-  const md = useMediaQuery("md");
+  const t = useTranslate();
+  const { currentUser, isInitialized: authInitialized, userTagsSetting } = useAuth();
+  const { isInitialized: instanceInitialized } = useInstance();
   const [shareImageDialogOpen, setShareImageDialogOpen] = useState(false);
   const params = useParams();
   const location = useLocation();
   const { state: locationState, hash } = location;
+  const memoViewRef = useRef<MemoViewHandle>(null);
+  const commentSectionRef = useRef<MemoCommentSectionHandle>(null);
+  const handleShareImageOpen = useCallback(() => setShareImageDialogOpen(true), []);
+  const handleEdit = useCallback(() => memoViewRef.current?.openEditor(), []);
 
   // Detect share mode from the route parameter.
   const shareToken = params.token;
@@ -32,32 +111,109 @@ const MemoDetail = () => {
     data: memoFromDirect,
     error: directError,
     isLoading: directLoading,
+    isUnavailable: directUnavailable,
+    fetchStatus: directFetchStatus,
   } = useMemo(memoNameFromParams, { enabled: !isShareMode && !!memoNameFromParams });
   const { data: memoFromShare, error: shareError, isLoading: shareLoading } = useSharedMemo(shareToken ?? "", { enabled: isShareMode });
 
   const memo = isShareMode ? memoFromShare : memoFromDirect;
   const error = isShareMode ? shareError : directError;
   const isLoading = isShareMode ? shareLoading : directLoading;
+  const hasExplicitOrigin =
+    !!locationState && typeof locationState === "object" && typeof (locationState as { from?: unknown }).from === "string";
+  const resolvedOrigin = resolveMemoDetailOrigin(locationState, { memoArchived: memo?.state === State.ARCHIVED });
+  const parentPage = !hasExplicitOrigin && !currentUser && memo?.state !== State.ARCHIVED ? ROUTES.EXPLORE : resolvedOrigin;
   const memoName = memo?.name ?? memoNameFromParams;
+  // Keyed by memo so another memo never renders revealed; cleared on leave so returning blurs again.
+  const [blurRevealedMemoName, setBlurRevealedMemoName] = useState<string>();
+  const showBlurredContent = blurRevealedMemoName === memoName;
+  const handleShowBlurredContentChange = useCallback((show: boolean) => setBlurRevealedMemoName(show ? memoName : undefined), [memoName]);
+  useEffect(() => setBlurRevealedMemoName(undefined), [memoName]);
+  const displayMemo = useReactMemo(() => {
+    if (!memo) return undefined;
+    if (!isShareMode) return memo;
+    return { ...memo, attachments: withShareAttachmentLinks(memo.attachments as Attachment[], shareToken!) };
+  }, [isShareMode, memo, shareToken]);
 
   useMemoDetailError({
     error: error as Error | null,
   });
 
-  const { data: parentMemo } = useMemo(memo?.parent || "", {
-    enabled: !!memo?.parent,
+  const {
+    data: fetchedParent,
+    error: parentError,
+    isUnavailable: parentUnavailable,
+    refetch: refetchParent,
+  } = useMemo(memo?.parent || "", {
+    enabled: !isShareMode && !!memo?.parent,
   });
 
-  const { data: commentsResponse } = useMemoComments(memoName, {
-    enabled: !!memo,
-  });
-  const comments = commentsResponse?.memos || [];
+  // Private parents return 401 to guests. The transport still owns session
+  // recovery; only a settled guest view treats that result as unavailable.
+  const guestParentDenied =
+    authInitialized && !currentUser && parentError instanceof ConnectError && parentError.code === Code.Unauthenticated;
+  const parentStatus: MemoParentStatus | undefined =
+    !isShareMode && memo?.parent
+      ? parentUnavailable || guestParentDenied
+        ? "unavailable"
+        : parentError
+          ? "error"
+          : !fetchedParent
+            ? "loading"
+            : undefined
+      : undefined;
+  const parentMemo = parentStatus ? undefined : fetchedParent;
+  const handleParentRetry = useCallback(() => {
+    void refetchParent();
+  }, [refetchParent]);
 
+  const {
+    data: comments = [],
+    fetchNextPage: fetchNextComments,
+    hasNextPage: hasNextComments,
+    isFetchingNextPage: isFetchingNextComments,
+  } = useInfiniteMemoComments(memoName, {
+    enabled: !isShareMode && !!memo,
+  });
+  const commentCount = memo ? Math.max(memo.commentCount, comments.length) : 0;
+
+  const handleCommentsOpen = useCallback(() => {
+    commentSectionRef.current?.scrollIntoView();
+    window.history.replaceState(window.history.state, "", `${location.pathname}${location.search}#${MEMO_COMMENTS_ANCHOR_ID}`);
+  }, [location.pathname, location.search]);
+
+  const handleCommentCreate = useCallback(() => {
+    handleCommentsOpen();
+    void commentSectionRef.current?.openEditor();
+  }, [handleCommentsOpen]);
+
+  // Scroll to the hash target once it's in the DOM. The effect re-runs as the memo loads (footnote
+  // anchors) and as comments arrive (comment anchors), since the target may render in either; the
+  // ref guards against re-scrolling the same hash on every later comments page-load.
+  const scrolledHashRef = useRef("");
   useEffect(() => {
-    if (!hash || comments.length === 0) return;
-    const el = document.getElementById(hash.slice(1));
-    el?.scrollIntoView({ behavior: "smooth", block: "center" });
-  }, [hash, comments]);
+    if (!hash) return;
+    const scrollKey = `${memoName}\0${hash}`;
+    if (scrolledHashRef.current === scrollKey) return;
+    const fragment = decodeURIComponent(hash.slice(1));
+    const commentSection = commentSectionRef.current;
+    if (commentSection && (fragment === MEMO_COMMENTS_ANCHOR_ID || fragment === LEGACY_MEMO_COMMENTS_ANCHOR_ID)) {
+      scrolledHashRef.current = scrollKey;
+      commentSection.scrollIntoView();
+      return;
+    }
+
+    // A legacy #comments link on a share-token page has no comment section. Let it
+    // resolve to a historical body heading instead of turning into a dead fragment.
+    const el = findMemoAnchorTarget(document, memoName, fragment);
+    if (!el) return;
+    scrolledHashRef.current = scrollKey;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [hash, memo, memoName, comments]);
+
+  // Keep the query mounted while revalidating a cached denial. Redirecting
+  // earlier would abort the request that could confirm restored access.
+  if (!isShareMode && directUnavailable && directFetchStatus === "idle" && !directError) return <Navigate to="/404" replace />;
 
   if (isShareMode) {
     const isNotFound = error instanceof ConnectError && (error.code === Code.NotFound || error.code === Code.Unauthenticated);
@@ -66,57 +222,82 @@ const MemoDetail = () => {
     }
   }
 
-  if (isLoading || !memo) {
+  // Start the permitted requests as soon as routing is unlocked, but do not
+  // expose content before tag-blur and instance display settings settle.
+  if (isLoading || !memo || !displayMemo || !authInitialized || !instanceInitialized) {
     return null;
   }
-
-  // In share mode, rewrite attachment URLs to include the share token for unauthenticated access.
-  const displayMemo = isShareMode
-    ? { ...memo, attachments: withShareAttachmentLinks(memo.attachments as Attachment[], shareToken!) }
-    : memo;
-  const mentionResolutionContents = [displayMemo.content, ...comments.map((comment: { content: string }) => comment.content)];
-
+  const contentHidden = isMemoBlurred(displayMemo, userTagsSetting) && !showBlurredContent;
+  const parentBlurred = !!parentMemo && isMemoBlurred(parentMemo, userTagsSetting);
+  const mentionResolutionContents = [displayMemo.content, ...comments.map((comment) => comment.content)];
+  const userResolutionNames = Array.from(
+    new Set([displayMemo, ...comments].flatMap((item) => [item.creator, ...(item.reactions ?? []).map((reaction) => reaction.creator)])),
+  );
   return (
-    <section className="@container w-full max-w-5xl min-h-full flex flex-col justify-start items-center sm:pt-3 md:pt-6 pb-8">
-      {!md && (
-        <MobileHeader>
-          <MemoDetailSidebarDrawer memo={displayMemo} onShareImageOpen={() => setShareImageDialogOpen(true)} />
-        </MobileHeader>
-      )}
-      <MentionResolutionProvider contents={mentionResolutionContents}>
-        <div className={cn("w-full flex flex-row justify-start items-start px-4 sm:px-6 gap-4")}>
-          <div className={cn("w-full md:w-[calc(100%-15rem)]")}>
-            {parentMemo && (
-              <div className="w-auto inline-block mb-2">
+    <section className="@container flex min-h-full w-full flex-col items-center pb-8 pt-3 md:pt-6">
+      <MentionResolutionProvider contents={mentionResolutionContents} userNames={userResolutionNames}>
+        <MemoSidebarRegistration
+          memo={displayMemo}
+          parentMemo={parentMemo}
+          parentStatus={parentStatus}
+          onParentRetry={handleParentRetry}
+          from={parentPage}
+          commentCount={isShareMode ? undefined : commentCount}
+          readonly={isShareMode}
+          contentHidden={contentHidden}
+          onEdit={handleEdit}
+          onCommentsOpen={handleCommentsOpen}
+          onCommentCreate={handleCommentCreate}
+          onShareImageOpen={handleShareImageOpen}
+        />
+        <div className="w-full max-w-2xl px-4 sm:px-6">
+          <div className="w-full">
+            {!isShareMode && parentStatus && (
+              <div className="mb-2 md:hidden">
+                <MemoParentPlaceholder status={parentStatus} onRetry={handleParentRetry} />
+              </div>
+            )}
+            {!isShareMode && parentMemo && (
+              <div className="w-auto inline-block mb-2 md:hidden">
                 <Link
-                  className="px-3 py-1 border border-border rounded-lg max-w-xs w-auto text-sm flex flex-row justify-start items-center flex-nowrap text-muted-foreground hover:shadow hover:opacity-80"
+                  className="px-3 py-1 border border-mu-line rounded-mu-lg max-w-xs w-auto mu-body flex flex-row justify-start items-center flex-nowrap text-mu-text-secondary hover:shadow hover:opacity-80"
                   to={`/${parentMemo.name}`}
-                  state={locationState}
+                  state={createMemoNavigationState(parentPage)}
                   viewTransition
                 >
-                  <ArrowUpLeftFromCircleIcon className="w-4 h-auto shrink-0 opacity-60 mr-2" />
-                  <span className="truncate">{parentMemo.content}</span>
+                  <ArrowUpLeftFromCircleIcon className="mu-icon shrink-0 opacity-60 mr-2" />
+                  <span className="truncate">{parentBlurred ? t("memo.parent-memo") : parentMemo.content}</span>
                 </Link>
               </div>
             )}
             <MemoView
-              key={`${displayMemo.name}-${displayMemo.updateTime}`}
+              ref={memoViewRef}
+              key={displayMemo.name}
               memo={displayMemo}
               compact={false}
-              parentPage={locationState?.from}
+              parentPage={parentPage}
               shareImageDialogOpen={shareImageDialogOpen}
+              showBlurredContent={showBlurredContent}
+              onShowBlurredContentChange={handleShowBlurredContentChange}
               showCreator
               showVisibility
               showPinned
+              showSpace
               onShareImageDialogOpenChange={setShareImageDialogOpen}
             />
-            <MemoCommentSection memo={displayMemo} comments={comments} parentPage={locationState?.from} />
+            {!isShareMode && (
+              <MemoCommentSection
+                ref={commentSectionRef}
+                memo={displayMemo}
+                comments={comments}
+                commentCount={commentCount}
+                parentPage={parentPage}
+                hasMoreComments={hasNextComments}
+                isFetchingMoreComments={isFetchingNextComments}
+                onLoadMoreComments={fetchNextComments}
+              />
+            )}
           </div>
-          {md && (
-            <div className="sticky top-0 left-0 shrink-0 -mt-6 w-56 h-full">
-              <MemoDetailSidebar className="py-6" memo={displayMemo} onShareImageOpen={() => setShareImageDialogOpen(true)} />
-            </div>
-          )}
         </div>
       </MentionResolutionProvider>
     </section>

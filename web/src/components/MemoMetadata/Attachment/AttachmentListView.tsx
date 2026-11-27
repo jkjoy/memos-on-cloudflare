@@ -1,18 +1,36 @@
-import { DownloadIcon, FileIcon, PaperclipIcon, PlayIcon } from "lucide-react";
-import type { PropsWithChildren } from "react";
-import { useMemo } from "react";
-import MetadataSection from "@/components/MemoMetadata/MetadataSection";
+import { buttonClasses } from "@usememos/ui";
+import { DownloadIcon, ExternalLinkIcon, FileIcon, PlayIcon } from "lucide-react";
+import type { KeyboardEvent, PropsWithChildren } from "react";
+import { Suspense, useMemo, useState } from "react";
+import { DRAWING_PAPER, DrawingViewer, isDrawingFilename } from "@/components/DrawingSheet";
 import MotionPhotoPreview from "@/components/MotionPhotoPreview";
+import VideoPoster from "@/components/VideoPoster";
 import { cn } from "@/lib/utils";
-import type { Attachment } from "@/types/proto/api/v1/attachment_service_pb";
-import { getAttachmentUrl } from "@/utils/attachment";
+import type { Attachment } from "@/types/proto/api/attachment_service_pb";
+import type { Memo } from "@/types/proto/api/memo_service_pb";
+import { getAttachmentUrl, isImage } from "@/utils/attachment";
+import { useTranslate } from "@/utils/i18n";
 import type { AttachmentVisualItem, PreviewMediaItem } from "@/utils/media-item";
 import { buildAttachmentVisualItems } from "@/utils/media-item";
+import {
+  METADATA_ROW_BOX_CLASSES,
+  METADATA_ROW_CLASSES,
+  METADATA_ROW_CONTENT_TEXT_CLASSES,
+  METADATA_ROW_CONTROLS_CLASSES,
+  METADATA_ROW_HINT_CLASSES,
+  METADATA_ROW_LABEL_CLASSES,
+  MetadataRowDetail,
+  MetadataRowIconSlot,
+} from "../MetadataSection";
 import AudioAttachmentItem from "./AudioAttachmentItem";
-import { getAttachmentMetadata, isAudioAttachment, separateAttachments } from "./attachmentHelpers";
+import { getAttachmentMetadata } from "./attachmentHelpers";
 import {
   COLLAGE_VIDEO_PLAY_BADGE_CLASS,
   COVER_MEDIA_CLASS,
+  DRAWING_SHEET_CELL_MEDIA_CLASS,
+  DRAWING_SHEET_MEDIA_CLASS,
+  DRAWING_SHEET_SINGLE_CLASS,
+  DRAWING_SHEET_TILE_CLASS,
   MEDIA_HOVER_GRADIENT_CLASS,
   MEDIA_HOVER_SURFACE_CLASS,
   NATURAL_MEDIA_CLASS,
@@ -23,102 +41,152 @@ import {
 } from "./attachmentVisualClasses";
 import { resolveVisualGalleryLayout } from "./visualGalleryLayout";
 
-interface AttachmentListViewProps {
-  attachments: Attachment[];
-  onImagePreview?: (items: PreviewMediaItem[], index: number) => void;
-}
-
 type VisualItem = AttachmentVisualItem;
-
-const AttachmentMeta = ({ attachment }: { attachment: Attachment }) => {
-  const { fileTypeLabel, fileSizeLabel } = getAttachmentMetadata(attachment);
-
-  return (
-    <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
-      <span>{fileTypeLabel}</span>
-      {fileSizeLabel && (
-        <>
-          <span className="text-muted-foreground/40">•</span>
-          <span>{fileSizeLabel}</span>
-        </>
-      )}
-    </div>
-  );
-};
-
-const DocumentItem = ({ attachment }: { attachment: Attachment }) => {
-  return (
-    <div className="group flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/65 px-3 py-2.5 transition-colors hover:bg-accent/20">
-      <div className="flex min-w-0 items-center gap-3">
-        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-muted/50 text-muted-foreground">
-          <FileIcon className="h-4 w-4" />
-        </div>
-        <div className="min-w-0">
-          <div className="truncate text-sm font-medium leading-tight text-foreground" title={attachment.filename}>
-            {attachment.filename}
-          </div>
-          <AttachmentMeta attachment={attachment} />
-        </div>
-      </div>
-      <DownloadIcon className="h-4 w-4 shrink-0 text-muted-foreground/60 transition-colors group-hover:text-foreground/70" />
-    </div>
-  );
-};
 
 const getMotionPreviewProps = (item: VisualItem) => ({
   motionUrl: item.previewItem.kind === "motion" ? item.previewItem.motionUrl : item.sourceUrl,
   presentationTimestampUs: item.previewItem.kind === "motion" ? item.previewItem.presentationTimestampUs : undefined,
 });
 
+/** A drawing (a `.canvas.png` image) shows as a sheet of paper instead of a framed photo. */
+const isDrawing = (item: VisualItem) => item.kind === "image" && isDrawingFilename(item.filename);
+
+/**
+ * A tile is a div, not a <button>: it holds block media. When it opens the viewer it takes the
+ * button role and keys, so keyboard users reach it too; its name comes from the media's alt text.
+ */
+const tileInteraction = (onPreview?: () => void) =>
+  onPreview
+    ? {
+        role: "button",
+        tabIndex: 0,
+        onClick: onPreview,
+        onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
+          // Only the tile's own keys: a motion photo's Live badge inside it is a control too.
+          if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
+          event.preventDefault();
+          onPreview();
+        },
+      }
+    : undefined;
+
 const VisualTile = ({
   className,
   onPreview,
   overlayLabel,
   children,
-}: PropsWithChildren<{ className?: string; onPreview?: () => void; overlayLabel?: string }>) => {
+}: PropsWithChildren<{ className?: string; onPreview?: () => void; overlayLabel?: string }>) => (
+  <div className={cn(VISUAL_TILE_BUTTON_CLASS, className)} {...tileInteraction(onPreview)}>
+    <div className={MEDIA_HOVER_SURFACE_CLASS}>
+      {children}
+      <div className={MEDIA_HOVER_GRADIENT_CLASS} aria-hidden />
+    </div>
+    {overlayLabel && <div className={OVERFLOW_TILE_OVERLAY_CLASS}>{overlayLabel}</div>}
+  </div>
+);
+
+/**
+ * The paper a drawing was made on. An export is opaque with the paper filling it, so its corner
+ * pixel is paper; a drawing made before the paper was fixed keeps its own. Undefined when the
+ * image can't be read.
+ */
+const readPaperColor = (img: HTMLImageElement): string | undefined => {
+  try {
+    const context = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    if (!context) return undefined;
+    context.drawImage(img, 0, 0, 1, 1, 0, 0, 1, 1);
+    const [r, g, b] = context.getImageData(0, 0, 1, 1).data;
+    return `rgb(${r} ${g} ${b})`;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * A drawing as a sheet of paper. The sheet extends the drawing's own paper beyond its edges, so
+ * it can be any size. On its own it is a bordered sheet; in a collage (`framed`) it takes the photos'
+ * hairline frame, so every cell of the grid has the same edge. The image is the original file at 2x: exports carry 2 pixels per drawn
+ * pixel, so it shows at the size it was drawn and keeps strokes and text sharp.
+ */
+const DrawingTile = ({
+  item,
+  className,
+  mediaClassName,
+  onPreview,
+  overlayLabel,
+  framed = false,
+}: {
+  item: VisualItem;
+  className: string;
+  mediaClassName: string;
+  onPreview?: () => void;
+  overlayLabel?: string;
+  framed?: boolean;
+}) => {
+  const [paper, setPaper] = useState(DRAWING_PAPER);
   return (
-    <button type="button" className={cn(VISUAL_TILE_BUTTON_CLASS, className)} onClick={onPreview}>
-      <div className={MEDIA_HOVER_SURFACE_CLASS}>
-        {children}
-        <div className={MEDIA_HOVER_GRADIENT_CLASS} aria-hidden />
-      </div>
+    <div
+      className={cn(framed ? VISUAL_TILE_BUTTON_CLASS : DRAWING_SHEET_TILE_CLASS, className)}
+      style={{ background: paper }}
+      {...tileInteraction(onPreview)}
+    >
+      <img
+        src={item.sourceUrl}
+        srcSet={`${item.sourceUrl} 2x`}
+        alt={item.filename}
+        className={mediaClassName}
+        loading="lazy"
+        decoding="async"
+        onLoad={(event) => setPaper(readPaperColor(event.currentTarget) ?? DRAWING_PAPER)}
+      />
       {overlayLabel && <div className={OVERFLOW_TILE_OVERLAY_CLASS}>{overlayLabel}</div>}
-    </button>
+    </div>
   );
 };
 
 const VideoPlayBadge = ({ className, children }: PropsWithChildren<{ className?: string }>) => (
-  <span
+  <div
     className={cn(
-      "pointer-events-none absolute inline-flex items-center justify-center rounded-full bg-background/85 text-foreground shadow-sm backdrop-blur-sm",
+      "pointer-events-none absolute flex items-center justify-center rounded-full bg-mu-canvas/80 text-mu-text/70 backdrop-blur-sm",
       className,
     )}
   >
     {children}
-  </span>
+  </div>
 );
 
 const CollageVisualItem = ({
   item,
-  onPreview,
   className,
   overlayLabel,
+  onPreview,
 }: {
   item: VisualItem;
-  onPreview?: () => void;
   className?: string;
   overlayLabel?: string;
+  onPreview?: () => void;
 }) => {
   const motionPreviewProps = item.kind === "motion" ? getMotionPreviewProps(item) : undefined;
-
+  if (isDrawing(item)) {
+    return (
+      <DrawingTile
+        item={item}
+        className={cn("block h-full w-full", className)}
+        mediaClassName={DRAWING_SHEET_CELL_MEDIA_CLASS}
+        onPreview={onPreview}
+        overlayLabel={overlayLabel}
+        framed
+      />
+    );
+  }
   return (
     <VisualTile className={cn("block h-full w-full", className)} onPreview={onPreview} overlayLabel={overlayLabel}>
       {item.kind === "video" ? (
         <>
-          <video src={item.sourceUrl} className={COVER_MEDIA_CLASS} preload="metadata" />
+          <VideoPoster sourceUrl={item.sourceUrl} posterUrl={item.posterUrl} alt={item.filename} className={COVER_MEDIA_CLASS} />
           {!overlayLabel && (
             <VideoPlayBadge className={COLLAGE_VIDEO_PLAY_BADGE_CLASS}>
-              <PlayIcon className="h-3.5 w-3.5 fill-current" />
+              <PlayIcon className="mu-icon-sm fill-current" />
             </VideoPlayBadge>
           )}
         </>
@@ -129,8 +197,8 @@ const CollageVisualItem = ({
           alt={item.filename}
           presentationTimestampUs={motionPreviewProps.presentationTimestampUs}
           containerClassName="h-full w-full"
-          badgeClassName="left-2 top-2 px-2 py-0.5 text-[10px]"
-          mediaClassName={COVER_MEDIA_CLASS}
+          posterClassName={COVER_MEDIA_CLASS}
+          videoClassName={COVER_MEDIA_CLASS}
         />
       ) : (
         <img src={item.posterUrl} alt={item.filename} className={COVER_MEDIA_CLASS} loading="lazy" decoding="async" />
@@ -141,6 +209,12 @@ const CollageVisualItem = ({
 
 const SingleVisualItem = ({ item, onPreview }: { item: VisualItem; onPreview?: () => void }) => {
   const motionPreviewProps = item.kind === "motion" ? getMotionPreviewProps(item) : undefined;
+
+  if (isDrawing(item)) {
+    return (
+      <DrawingTile item={item} className={DRAWING_SHEET_SINGLE_CLASS} mediaClassName={DRAWING_SHEET_MEDIA_CLASS} onPreview={onPreview} />
+    );
+  }
 
   if (item.kind === "image") {
     return (
@@ -161,7 +235,7 @@ const SingleVisualItem = ({ item, onPreview }: { item: VisualItem; onPreview?: (
           containerClassName="max-w-full"
           posterClassName={cn(NATURAL_MEDIA_CLASS, "object-contain")}
           videoClassName={SINGLE_MOTION_VIDEO_CLASS}
-          badgeClassName="left-2 top-2 px-2 py-0.5 text-[10px]"
+          badgeClassName="left-2 top-2 px-2 py-0.5 mu-caption"
         />
       </VisualTile>
     );
@@ -170,108 +244,174 @@ const SingleVisualItem = ({ item, onPreview }: { item: VisualItem; onPreview?: (
   return (
     <VisualTile className={cn("block", SINGLE_VIDEO_CARD_WIDTH_CLASS)} onPreview={onPreview}>
       <div className="relative aspect-video bg-black/5">
-        <video src={item.sourceUrl} poster={item.posterUrl} className={COVER_MEDIA_CLASS} preload="metadata" />
+        <VideoPoster sourceUrl={item.sourceUrl} posterUrl={item.posterUrl} alt={item.filename} className={COVER_MEDIA_CLASS} />
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/35 via-black/5 to-transparent" />
         <VideoPlayBadge className="bottom-3 right-3 h-9 w-9">
-          <PlayIcon className="h-4 w-4 fill-current" />
+          <PlayIcon className="mu-icon fill-current" />
         </VideoPlayBadge>
       </div>
     </VisualTile>
   );
 };
 
-const VisualGallery = ({ items, onPreview }: { items: VisualItem[]; onPreview?: (itemId: string) => void }) => {
-  const layout = resolveVisualGalleryLayout(items);
+interface AttachmentGalleryProps {
+  visual: Attachment[];
+  onImagePreview?: (items: PreviewMediaItem[], index: number) => void;
+  /** Opens drawings in the drawing viewer instead of the image viewer, with Edit when `canEdit`. */
+  drawings?: { memo: Pick<Memo, "name" | "attachments">; canEdit: boolean };
+}
+
+/** The memo's images, motion photos and videos as the bare gallery, flush with the content. */
+export const AttachmentGallery = ({ visual, onImagePreview, drawings }: AttachmentGalleryProps) => {
+  const visualItems = useMemo(() => buildAttachmentVisualItems(visual), [visual]);
+  const layout = resolveVisualGalleryLayout(visualItems);
+  const [openDrawing, setOpenDrawing] = useState<VisualItem>();
 
   if (!layout) {
     return null;
   }
 
+  const handlePreview = (itemId: string) => {
+    const previewItems = visualItems.map((item) => item.previewItem);
+    const index = previewItems.findIndex((item) => item.id === itemId);
+    onImagePreview?.(previewItems, index >= 0 ? index : 0);
+  };
+
+  // A drawing opens as a drawing: in the read-only canvas, not the image viewer.
+  const openItem = (item: VisualItem) => {
+    if (drawings && isDrawing(item) && item.attachments[0]) setOpenDrawing(item);
+    else handlePreview(item.id);
+  };
+
+  const drawingViewer = drawings && openDrawing?.attachments[0] && (
+    <Suspense fallback={null}>
+      <DrawingViewer
+        attachment={openDrawing.attachments[0]}
+        memo={drawings.memo}
+        canEdit={drawings.canEdit}
+        onClose={() => setOpenDrawing(undefined)}
+        onNoScene={() => {
+          setOpenDrawing(undefined);
+          handlePreview(openDrawing.id);
+        }}
+      />
+    </Suspense>
+  );
+
   if (layout.mode === "single") {
     return (
       <div className="w-full">
-        <SingleVisualItem item={layout.item} onPreview={() => onPreview?.(layout.item.id)} />
+        <SingleVisualItem item={layout.item} onPreview={() => openItem(layout.item)} />
+        {drawingViewer}
       </div>
     );
   }
 
   return (
-    <div className={layout.containerClassName}>
+    <div className={cn("w-full", layout.containerClassName)}>
       {layout.cells.map(({ item, className, overlayLabel }) => (
-        <CollageVisualItem
-          key={item.id}
-          item={item}
-          className={className}
-          overlayLabel={overlayLabel}
-          onPreview={() => onPreview?.(item.id)}
-        />
+        <CollageVisualItem key={item.id} item={item} className={className} overlayLabel={overlayLabel} onPreview={() => openItem(item)} />
       ))}
+      {drawingViewer}
     </div>
   );
 };
 
-const AudioList = ({ attachments, compact = false }: { attachments: Attachment[]; compact?: boolean }) => (
-  <div className={cn("gap-2", compact ? "grid grid-cols-1 sm:grid-cols-2" : "flex flex-col")}>
-    {attachments.map((attachment) => (
+/** The file server renders only images and PDFs inline; it serves every other file as a download. */
+const opensInline = (mimeType: string) => mimeType === "application/pdf" || isImage(mimeType);
+
+/** Share links carry an external link too, but it still points at this instance's file server. A link that does not parse is not ours. */
+const isServedHere = (url: string) => {
+  try {
+    return new URL(url, window.location.origin).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * A document is a row: file glyph in the slot, name, type and size on the detail rail.
+ * A file the browser can show, or a link to another site, opens in a new tab; any other
+ * file downloads. A shown file offers its download in the trailing overlay. Hint and
+ * controls only appear over the detail rail once the row is engaged, so the rail stays on
+ * the same edge as every other row's at rest.
+ */
+const DocumentRow = ({ attachment }: { attachment: Attachment }) => {
+  const t = useTranslate();
+  const { fileTypeLabel, fileSizeLabel } = getAttachmentMetadata(attachment);
+  const url = getAttachmentUrl(attachment);
+  const body = (
+    <>
+      <MetadataRowIconSlot icon={FileIcon} />
+      <span className={METADATA_ROW_CONTENT_TEXT_CLASSES}>{attachment.filename}</span>
+      <MetadataRowDetail parts={[fileTypeLabel, fileSizeLabel]} />
+    </>
+  );
+
+  if (!isServedHere(url)) {
+    return (
+      <a
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        title={t("common.open-name", { name: attachment.filename })}
+        className={METADATA_ROW_CLASSES}
+      >
+        {body}
+        <ExternalLinkIcon aria-hidden="true" className={METADATA_ROW_HINT_CLASSES} />
+      </a>
+    );
+  }
+
+  if (!opensInline(attachment.type)) {
+    return (
+      <a href={url} download title={t("common.download-name", { name: attachment.filename })} className={METADATA_ROW_CLASSES}>
+        {body}
+        <DownloadIcon aria-hidden="true" className={METADATA_ROW_HINT_CLASSES} />
+      </a>
+    );
+  }
+
+  return (
+    <div className={METADATA_ROW_BOX_CLASSES}>
+      <a
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        title={t("common.open-name", { name: attachment.filename })}
+        className={METADATA_ROW_LABEL_CLASSES}
+      >
+        {body}
+      </a>
+      <div className={METADATA_ROW_CONTROLS_CLASSES}>
+        <a
+          href={url}
+          download
+          title={t("common.download")}
+          aria-label={t("common.download-name", { name: attachment.filename })}
+          className={buttonClasses({ variant: "ghost", size: "xs", iconOnly: true })}
+        >
+          <DownloadIcon className="mu-icon-sm" />
+        </a>
+      </div>
+    </div>
+  );
+};
+
+/** Audio and file attachments as metadata rows, for a host that owns the row list. */
+export const AttachmentRows = ({ audio, docs }: { audio: Attachment[]; docs: Attachment[] }) => (
+  <>
+    {audio.map((attachment) => (
       <AudioAttachmentItem
         key={attachment.name}
         filename={attachment.filename}
         sourceUrl={getAttachmentUrl(attachment)}
         mimeType={attachment.type}
         size={Number(attachment.size)}
-        compact={compact}
       />
     ))}
-  </div>
-);
-
-const DocsList = ({ attachments }: { attachments: Attachment[] }) => (
-  <div className="flex flex-col gap-2">
-    {attachments.map((attachment) => (
-      <a key={attachment.name} href={getAttachmentUrl(attachment)} download title={`Download ${attachment.filename}`}>
-        <DocumentItem attachment={attachment} />
-      </a>
+    {docs.map((attachment) => (
+      <DocumentRow key={attachment.name} attachment={attachment} />
     ))}
-  </div>
+  </>
 );
-
-const Divider = () => <div className="border-t border-border/70 opacity-80" />;
-
-const AttachmentListView = ({ attachments, onImagePreview }: AttachmentListViewProps) => {
-  const { visual, audio, docs } = useMemo(() => separateAttachments(attachments), [attachments]);
-  const visualItems = useMemo(() => buildAttachmentVisualItems(visual), [visual]);
-  const previewItems = useMemo(() => visualItems.map((item) => item.previewItem), [visualItems]);
-  const hasVisual = visualItems.length > 0;
-  const hasAudio = audio.length > 0;
-  const hasDocs = docs.length > 0;
-  const hasMedia = hasVisual || hasAudio;
-
-  if (attachments.length === 0) {
-    return null;
-  }
-
-  const handlePreview = (itemId: string) => {
-    const index = previewItems.findIndex((item) => item.id === itemId);
-    onImagePreview?.(previewItems, index >= 0 ? index : 0);
-  };
-
-  return (
-    <MetadataSection
-      icon={PaperclipIcon}
-      title="Attachments"
-      count={visualItems.length + audio.length + docs.length}
-      contentClassName="flex flex-col gap-2 p-2"
-    >
-      {hasMedia && (
-        <div className="flex flex-col gap-2">
-          {hasVisual && <VisualGallery items={visualItems} onPreview={handlePreview} />}
-          {hasAudio && <AudioList attachments={audio.filter(isAudioAttachment)} compact />}
-        </div>
-      )}
-      {hasMedia && hasDocs && <Divider />}
-      {hasDocs && <DocsList attachments={docs} />}
-    </MetadataSection>
-  );
-};
-
-export default AttachmentListView;

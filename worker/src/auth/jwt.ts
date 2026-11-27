@@ -46,6 +46,7 @@ export async function createRefreshToken(
 
   const token = await new SignJWT({
     tid: tokenId,
+    sessionVersion: 2,
     name: user.username,
     role: user.role,
     status: user.status,

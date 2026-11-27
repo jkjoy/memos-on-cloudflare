@@ -2,6 +2,11 @@
 
 将 [Memos](https://github.com/usememos/memos) 笔记应用完整迁移到 Cloudflare 边缘平台，使用 Workers + D1 + R2 替代原有的 Go + SQLite + 本地存储架构。
 
+前端基于 [Memos 26.11.2](https://github.com/usememos/memos/releases/tag/26.11.2)，使用该版本的官方 REST 路径及 Protobuf JSON 数据格式。已有客户端仍可使用 `/api/v1/*`。
+
+Worker 的实例配置通过 API 写入 D1。原版基于服务器配置目录的声明式管理（plan/apply）在 Cloudflare 运行时不可用。
+ZIP 导入上限为 24 MiB，解压上限为 48 MiB。附件缩略图请求返回原图。SMTP 测试支持端口 465 的隐式 TLS 和端口 587 的 STARTTLS。
+
 ## 技术栈
 
 | 层级 | 技术 |
@@ -16,7 +21,7 @@
 
 ## 前置要求
 
-- [Node.js](https://nodejs.org/) >= 18
+- [Node.js](https://nodejs.org/) >= 24 和 Corepack（用于运行前端锁定的 pnpm 版本）
 - [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/) >= 4.14
 - Cloudflare 账号（已开通 Workers、D1、R2）
 
@@ -32,8 +37,8 @@ cd memos-on-cloudflare
 ### 2. 安装依赖
 
 ```bash
-npm install
-cd web && npm install && cd ..
+npm ci
+cd web && corepack pnpm install --frozen-lockfile && cd ..
 ```
 
 ### 3. 创建 Cloudflare 资源
@@ -55,7 +60,7 @@ wrangler r2 bucket create cfmemos
 directory = "./web/dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/api/*", "/file/*", "/u/*"]
+run_worker_first = ["/api/*", "/file/*", "/u/*", "/explore/rss.xml"]
 
 [[d1_databases]]
 binding = "DB"
@@ -102,6 +107,7 @@ npm run deploy
 ```bash
 # 终端 1：启动 Worker 后端（端口 8787）
 npm run db:migrate   # 首次运行需要初始化本地数据库
+npm run build:web    # Worker 静态资源首次构建
 npm run dev
 
 # 终端 2：启动前端开发服务器（端口 3001，自动代理 API 到 8787）
@@ -109,6 +115,8 @@ npm run dev:web
 ```
 
 浏览器访问 `http://localhost:3001`。
+
+本地开发时在仓库根目录的 `.dev.vars` 中配置 `JWT_SECRET`。
 
 ## 项目结构
 
@@ -137,12 +145,13 @@ npm run dev:web
 │       └── middleware/    # 认证中间件
 └── web/
     └── src/
-        ├── connect.ts     # REST 客户端（替代 Connect RPC）
+        ├── connect.ts     # 基于上游服务定义的客户端
+        ├── api/           # 官方 REST 请求与响应编解码
         ├── contexts/      # React Context（实例、认证）
         ├── components/    # UI 组件
         ├── pages/         # 页面路由
         ├── locales/       # i18n 翻译文件
-        └── shims/         # @bufbuild/protobuf 兼容层
+        └── types/proto/   # 上游 Protobuf 服务与数据定义
 ```
 
 ## 环境变量
@@ -196,7 +205,7 @@ npm run dev:web
 | AI | OpenAI/Gemini API | Cloudflare Workers AI |
 | 部署 | Docker/二进制 | `wrangler deploy` |
 | 运维 | 需要服务器 | 无服务器，零运维 |
-| 前端通信 | Connect RPC (protobuf) | REST JSON |
+| 前端通信 | Connect RPC (protobuf) | 官方 REST API (Protobuf JSON) |
 
 ## 常见问题
 
@@ -209,7 +218,7 @@ npm run dev:web
 确认 `wrangler.toml` 的 `[assets]` 配置包含：
 
 ```toml
-run_worker_first = ["/api/*", "/file/*", "/u/*"]
+run_worker_first = ["/api/*", "/file/*", "/u/*", "/explore/rss.xml"]
 ```
 
 否则 Cloudflare 静态资源层可能会先处理请求，并把不存在的 API 路径回退到 SPA 的 `index.html`，最终显示前端 404 页面，而不是进入 Worker API 路由。

@@ -4,6 +4,11 @@ import type { Env, UserPayload } from "../types";
 import { authOptional } from "../middleware/auth";
 import { verifyRefreshToken } from "../auth/jwt";
 import * as shareDB from "../db/share";
+import * as memoDB from "../db/memo";
+import { getAttachmentReadDeniedStatus, type AttachmentRow } from "./attachments";
+import { exportMemoArchive } from "./memo-transfer";
+import { findUserById } from "../db/user";
+import { detectAndroidMotionPhoto } from "../motion-photo";
 
 type FileApp = { Bindings: Env; Variables: { user: UserPayload } };
 
@@ -67,16 +72,25 @@ const resolveUserFromRequest = async (c: { req: { header: (name: string) => stri
 
   try {
     const claims = await verifyRefreshToken(refreshToken, c.env.JWT_SECRET);
+    if (!claims.tid) return undefined;
+    const session = await c.env.DB.prepare("SELECT 1 FROM auth_session WHERE token_id = ? AND user_id = ? AND expires_ts > unixepoch()")
+      .bind(claims.tid, Number(claims.sub)).first();
+    const user = session && await findUserById(c.env.DB, Number(claims.sub));
+    if (!user || user.row_status !== "NORMAL") return undefined;
     return {
-      id: Number(claims.sub),
-      username: claims.name,
-      role: claims.role,
-      status: claims.status,
+      id: user.id,
+      username: user.username,
+      role: user.role,
+      status: user.row_status,
     };
   } catch {
     return undefined;
   }
 };
+
+fileRoutes.on(["HEAD", "GET"], "/users/:username/export", authOptional, async (c) => {
+  return exportMemoArchive(c, await resolveUserFromRequest(c));
+});
 
 async function hasValidShareTokenForAttachment(db: D1Database, token: string | undefined, memoId: number | null) {
   if (!token || !memoId) {
@@ -94,61 +108,54 @@ async function hasValidShareTokenForAttachment(db: D1Database, token: string | u
 // Serve attachment file
 fileRoutes.get("/attachments/:uid/:filename", authOptional, async (c) => {
   const uid = c.req.param("uid");
-  const filename = c.req.param("filename");
 
   const att = await c.env.DB.prepare(
     "SELECT * FROM attachment WHERE uid = ?"
-  ).bind(uid).first<{ id: number; creator_id: number; type: string; size: number; reference: string; memo_id: number | null; filename: string }>();
+  ).bind(uid).first<AttachmentRow>();
 
   if (!att) return c.notFound();
 
-  let cacheControl = "private, no-store";
   const hasShareAccess = await hasValidShareTokenForAttachment(c.env.DB, c.req.query("share_token") || c.req.query("shareToken"), att.memo_id);
 
-  // Check visibility via memo
-  if (att.memo_id) {
-    const memo = await c.env.DB.prepare(
-      "SELECT visibility, creator_id FROM memo WHERE id = ?"
-    ).bind(att.memo_id).first<{ visibility: string; creator_id: number }>();
+  const user = await resolveUserFromRequest(c);
+  const denied = await getAttachmentReadDeniedStatus(c.env.DB, att, user, hasShareAccess);
+  if (denied) {
+    return c.json({ error: denied === 401 ? "Authentication required" : denied === 404 ? "Attachment not found" : "Permission denied" }, denied);
+  }
+  const memo = att.memo_id ? await memoDB.getMemoById(c.env.DB, att.memo_id) : null;
+  const publicAccess = memo?.row_status === "NORMAL" && memo.visibility === "PUBLIC" && await memoDB.allowsAnonymousMemoAccess(c.env.DB);
+  const cacheControl = publicAccess && !hasShareAccess ? "public, no-cache" : "private, no-store";
 
-    if (memo) {
-      if (!hasShareAccess) {
-        const user = await resolveUserFromRequest(c);
-        if (memo.visibility === "PRIVATE" && (!user || user.id !== memo.creator_id)) {
-          return c.json({ error: "Permission denied" }, 403);
-        }
-        if (memo.visibility === "PROTECTED" && !user) {
-          return c.json({ error: "Authentication required" }, 401);
-        }
-        if (memo.visibility === "PUBLIC") {
-          cacheControl = "public, max-age=31536000, immutable";
-        } else if (user?.id === memo.creator_id) {
-          cacheControl = "private, max-age=300";
-        }
-      }
-    } else {
-      const user = await resolveUserFromRequest(c);
-      if (!user || (user.id !== att.creator_id && user.role !== "ADMIN")) {
-        return c.json({ error: "Permission denied" }, 403);
-      }
-    }
-  } else {
-    const user = await resolveUserFromRequest(c);
-    if (!user || (user.id !== att.creator_id && user.role !== "ADMIN")) {
-      return c.json({ error: "Permission denied" }, 403);
+  if (att.storage_type === "EXTERNAL") {
+    try {
+      const target = new URL(att.reference);
+      return target.protocol === "http:" || target.protocol === "https:" ? Response.redirect(target.href, 302) : c.notFound();
+    } catch {
+      return c.notFound();
     }
   }
 
-  const range = parseRangeHeader(c.req.header("Range"), att.size);
-  const r2Object = range
-    ? await c.env.BUCKET.get(att.reference, { range: { offset: range.start, length: range.length } })
-    : await c.env.BUCKET.get(att.reference);
+  const wantsMotion = c.req.query("motion") === "true";
+  let offset = 0;
+  if (wantsMotion) {
+    const payload = JSON.parse(att.payload || "{}");
+    if (payload.motionMedia?.family !== "ANDROID_MOTION_PHOTO" && payload.motionMedia?.family !== 2) {
+      return c.json({ error: "Attachment does not have a motion clip" }, 400);
+    }
+    const start = payload.motionVideoStart ?? (await detectAndroidMotionPhoto(c.env.BUCKET, att.reference, att.size))?.videoStart;
+    if (!Number.isSafeInteger(start) || start < 2 || start >= att.size) return c.notFound();
+    offset = start;
+  }
+  const size = att.size - offset;
+  const range = parseRangeHeader(c.req.header("Range"), size);
+  const r2Range = range ? { offset: offset + range.start, length: range.length } : offset ? { offset, length: size } : undefined;
+  const r2Object = await c.env.BUCKET.get(att.reference, r2Range ? { range: r2Range } : undefined);
   if (!r2Object) {
     return c.notFound();
   }
 
-  let contentType = att.type || "application/octet-stream";
-  if (UNSAFE_MIME_TYPES.has(contentType)) {
+  let contentType = wantsMotion ? "video/mp4" : att.type || "application/octet-stream";
+  if (UNSAFE_MIME_TYPES.has(contentType.split(";")[0].trim().toLowerCase())) {
     contentType = "application/octet-stream";
   }
 
@@ -156,17 +163,16 @@ fileRoutes.get("/attachments/:uid/:filename", authOptional, async (c) => {
     "Content-Type": contentType,
     "Cache-Control": cacheControl,
     "Accept-Ranges": "bytes",
+    "X-Content-Type-Options": "nosniff",
   };
 
   if (range) {
-    headers["Content-Range"] = `bytes ${range.start}-${range.end}/${att.size}`;
+    headers["Content-Range"] = `bytes ${range.start}-${range.end}/${size}`;
     headers["Content-Length"] = String(range.length);
     return new Response(r2Object.body, { status: 206, headers });
   }
 
-  if (r2Object.size) {
-    headers["Content-Length"] = String(r2Object.size);
-  }
+  headers["Content-Length"] = String(size);
 
   return new Response(r2Object.body, { status: 200, headers });
 });

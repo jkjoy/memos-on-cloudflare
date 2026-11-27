@@ -22,7 +22,7 @@ interface Token {
   position: number;
 }
 
-type LiteralValue = string | number | boolean;
+type LiteralValue = string | number | boolean | null;
 
 type AstNode =
   | { type: "literal"; value: LiteralValue }
@@ -50,6 +50,8 @@ type Operand = OperandSql | OperandValue;
 interface CompileContext {
   db: D1Database;
   nowSeconds: number;
+  viewer?: { id: number };
+  attachment?: boolean;
 }
 
 const BOOLEAN_FIELD_SQL: Record<string, string> = {
@@ -59,6 +61,9 @@ const BOOLEAN_FIELD_SQL: Record<string, string> = {
   has_code: "COALESCE(json_extract(memo.payload, '$.property.hasCode'), 0)",
   has_incomplete_task: "COALESCE(json_extract(memo.payload, '$.property.hasIncompleteTask'), 0)",
   has_incomplete_tasks: "COALESCE(json_extract(memo.payload, '$.property.hasIncompleteTask'), 0)",
+  has_location: "(json_type(memo.payload, '$.location') IS 'object')",
+  has_attachments: "EXISTS (SELECT 1 FROM attachment WHERE memo_id = memo.id)",
+  has_image: "(COALESCE(json_extract(memo.payload, '$.property.hasInlineImage'), instr(memo.content, '![') > 0) OR EXISTS (SELECT 1 FROM attachment WHERE memo_id = memo.id AND type LIKE 'image/%'))",
 };
 
 const SCALAR_FIELD_SQL: Record<string, string> = {
@@ -67,10 +72,21 @@ const SCALAR_FIELD_SQL: Record<string, string> = {
   created_ts: "memo.created_ts",
   updated_ts: "memo.updated_ts",
   visibility: "memo.visibility",
+  name: "('memos/' || memo.uid)",
+  parent: "NULLIF(json_extract(memo.payload, '$.parent'), '')",
+  space: "(SELECT 'spaces/' || space.uid FROM space WHERE space.id = memo.space_id)",
   ...BOOLEAN_FIELD_SQL,
 };
 
-const VISIBILITY_VALUES = new Set(["PUBLIC", "PROTECTED", "PRIVATE"]);
+const VISIBILITY_VALUES = new Set(["PUBLIC", "PROTECTED", "PRIVATE", "SPACE"]);
+const ATTACHMENT_FIELD_SQL: Record<string, string> = {
+  filename: "attachment.filename",
+  mime_type: "attachment.type",
+  create_time: "attachment.created_ts",
+  memo_id: "attachment.memo_id",
+  memo: "attachment.memo_id",
+  space: SCALAR_FIELD_SQL.space,
+};
 
 function tokenize(input: string): Token[] {
   const tokens: Token[] = [];
@@ -160,7 +176,7 @@ function tokenize(input: string): Token[] {
       continue;
     }
 
-    if ("()[],.!<>+-*/".includes(ch)) {
+    if ("()[],.!<>+-*/:".includes(ch)) {
       push("symbol", ch, position);
       index += 1;
       continue;
@@ -212,7 +228,7 @@ class Parser {
   private parseComparison(): AstNode {
     let node = this.parseAdditive();
     const token = this.current();
-    if (token.type === "symbol" && ["==", "!=", "<", "<=", ">", ">="].includes(token.value)) {
+    if (token.type === "symbol" && ["==", "!=", "<", "<=", ">", ">=", ":"].includes(token.value)) {
       this.index += 1;
       node = { type: "binary", op: token.value, left: node, right: this.parseAdditive() };
     } else if (token.type === "identifier" && token.value === "in") {
@@ -300,6 +316,7 @@ class Parser {
       if (token.value === "true" || token.value === "false") {
         return { type: "literal", value: token.value === "true" };
       }
+      if (token.value === "null") return { type: "literal", value: null };
       return { type: "identifier", name: token.value };
     }
     throw new MemoFilterError(`Unexpected token '${token.value}'`, token.position);
@@ -426,6 +443,7 @@ function evaluateStatic(node: AstNode, ctx: CompileContext): LiteralValue | Lite
     case "literal":
       return node.value;
     case "identifier":
+      if (node.name === "now") return ctx.nowSeconds;
       if (VISIBILITY_VALUES.has(node.name)) {
         return node.name;
       }
@@ -442,6 +460,21 @@ function evaluateStatic(node: AstNode, ctx: CompileContext): LiteralValue | Lite
       const name = getCallName(node.callee);
       if (name === "now" && node.args.length === 0) {
         return ctx.nowSeconds;
+      }
+      if (name === "timestamp" && node.args.length === 1) {
+        const value = Date.parse(getStringLiteral(node.args[0], ctx));
+        if (Number.isFinite(value)) return Math.floor(value / 1000);
+        throw new MemoFilterError("Invalid timestamp");
+      }
+      if (name === "duration" && node.args.length === 1) {
+        const duration = getStringLiteral(node.args[0], ctx);
+        const units: Record<string, number> = { h: 3600, m: 60, s: 1, ms: 0.001, us: 0.000001, ns: 0.000000001 };
+        const parts = [...duration.matchAll(/(\d+(?:\.\d+)?)(ms|us|ns|h|m|s)/g)];
+        const sign = duration.startsWith("-") ? -1 : 1;
+        if (parts.length && parts.map(([part]) => part).join("") === duration.replace(/^[+-]/, "")) {
+          return sign * parts.reduce((sum, [, amount, unit]) => sum + Number(amount) * units[unit], 0);
+        }
+        throw new MemoFilterError("Invalid duration");
       }
       throw new MemoFilterError(`Unsupported function '${name || "unknown"}'`);
     }
@@ -483,6 +516,7 @@ function evaluateStatic(node: AstNode, ctx: CompileContext): LiteralValue | Lite
 }
 
 function literalToParam(value: LiteralValue): MemoFilterParam {
+  if (value === null) throw new MemoFilterError("null is only supported in equality comparisons");
   if (typeof value === "boolean") {
     return value ? 1 : 0;
   }
@@ -490,19 +524,22 @@ function literalToParam(value: LiteralValue): MemoFilterParam {
 }
 
 function compareStaticValues(left: LiteralValue, op: string, right: LiteralValue): boolean {
+  if ((left === null || right === null) && op !== "==" && op !== "!=") {
+    throw new MemoFilterError("null is only supported in equality comparisons");
+  }
   switch (op) {
     case "==":
       return left === right;
     case "!=":
       return left !== right;
     case "<":
-      return left < right;
+      return left! < right!;
     case "<=":
-      return left <= right;
+      return left! <= right!;
     case ">":
-      return left > right;
+      return left! > right!;
     case ">=":
-      return left >= right;
+      return left! >= right!;
     default:
       throw new MemoFilterError(`Unsupported comparison '${op}'`);
   }
@@ -562,6 +599,10 @@ function compileTagsExists(node: AstNode, ctx: CompileContext): MemoFilterWhere 
 
   const variableName = node.args[0].name;
   const predicate = node.args[1];
+  if (predicate.type === "binary" && predicate.op === "==") {
+    if (getFieldName(predicate.left) === variableName) return compileExactTagMatch(getStringLiteral(predicate.right, ctx));
+    if (getFieldName(predicate.right) === variableName) return compileExactTagMatch(getStringLiteral(predicate.left, ctx));
+  }
   if (predicate.type !== "call" || predicate.callee.type !== "member") {
     throw new MemoFilterError("tags.exists predicate must call startsWith, endsWith, or contains");
   }
@@ -602,7 +643,9 @@ async function resolveCreatorId(db: D1Database, value: string): Promise<number |
     return undefined;
   }
   const user = await findUserByUsername(db, username);
-  return user?.id;
+  if (user) return user.id;
+  if (/^\d+$/.test(username)) return Number(username);
+  return undefined;
 }
 
 class SqlCompiler {
@@ -624,6 +667,9 @@ class SqlCompiler {
       if (["==", "!=", "<", "<=", ">", ">="].includes(node.op)) {
         return this.compileComparison(node.left, node.op, node.right, ctx);
       }
+      if (node.op === ":" && ctx.attachment) {
+        return this.compileTextMatch(getFieldName(node.left), "contains", node.right, ctx);
+      }
     }
 
     if (node.type === "unary" && node.op === "!") {
@@ -636,12 +682,15 @@ class SqlCompiler {
     }
 
     const field = getFieldName(node);
-    if (field && BOOLEAN_FIELD_SQL[field]) {
+    if (!ctx.attachment && field && BOOLEAN_FIELD_SQL[field]) {
       return { sql: `${BOOLEAN_FIELD_SQL[field]} = 1`, params: [] };
     }
 
     if (node.type === "call") {
       const name = getCallName(node.callee);
+      if (ctx.attachment && node.callee.type === "member" && node.args.length === 1) {
+        return this.compileTextMatch(getFieldName(node.callee.object), node.callee.property, node.args[0], ctx);
+      }
       if (name === "content.contains") {
         if (node.args.length !== 1) {
           throw new MemoFilterError("content.contains expects one argument");
@@ -659,6 +708,15 @@ class SqlCompiler {
     throw new MemoFilterError("Expression must evaluate to a boolean");
   }
 
+  private compileTextMatch(field: string | undefined, operation: string, argument: AstNode, ctx: CompileContext): MemoFilterWhere {
+    if ((field !== "filename" && field !== "mime_type") || !["contains", "startsWith", "endsWith"].includes(operation)) {
+      throw new MemoFilterError("Unsupported attachment text comparison");
+    }
+    const value = escapeLike(getStringLiteral(argument, ctx));
+    const pattern = (operation === "startsWith" ? "" : "%") + value + (operation === "endsWith" ? "" : "%");
+    return { sql: `${ATTACHMENT_FIELD_SQL[field]} LIKE ? ESCAPE '\\'`, params: [pattern] };
+  }
+
   private async compileComparison(leftNode: AstNode, op: string, rightNode: AstNode, ctx: CompileContext): Promise<MemoFilterWhere> {
     const leftField = getFieldName(leftNode);
     const rightField = getFieldName(rightNode);
@@ -668,6 +726,14 @@ class SqlCompiler {
     }
     if (rightField === "creator") {
       return this.compileCreatorComparison(swapComparisonOperator(op), leftNode, ctx, true);
+    }
+    if (leftField === "space" && rightNode.type === "literal" && typeof rightNode.value === "string") {
+      const space = ctx.viewer && await ctx.db.prepare(
+        "SELECT 1 FROM space JOIN space_member ON space_member.space_id = space.id WHERE space.uid = ? AND space_member.user_id = ?",
+      ).bind(rightNode.value.replace(/^spaces\//, ""), ctx.viewer.id).first();
+      if (!space || op !== "==" || !rightNode.value.startsWith("spaces/")) {
+        throw new MemoFilterError("Invalid or inaccessible space filter");
+      }
     }
     if (leftField === "tag" && (op === "==" || op === "!=")) {
       return this.compileTagComparison(op, rightNode, ctx);
@@ -697,6 +763,9 @@ class SqlCompiler {
       if (Array.isArray(right.value)) {
         throw new MemoFilterError("Lists can only be used with 'in'");
       }
+      if (right.value === null && (op === "==" || op === "!=")) {
+        return { sql: `${left.sql} IS ${op === "!=" ? "NOT " : ""}NULL`, params: left.params };
+      }
       return {
         sql: `${left.sql} ${op} ?`,
         params: [...left.params, literalToParam(right.value)],
@@ -706,6 +775,9 @@ class SqlCompiler {
     if (left.kind === "value" && right.kind === "sql") {
       if (Array.isArray(left.value)) {
         throw new MemoFilterError("Lists can only be used with 'in'");
+      }
+      if (left.value === null && (op === "==" || op === "!=")) {
+        return { sql: `${right.sql} IS ${op === "!=" ? "NOT " : ""}NULL`, params: right.params };
       }
       return {
         sql: `? ${op} ${right.sql}`,
@@ -742,7 +814,8 @@ class SqlCompiler {
       return { sql: op === "==" ? "0 = 1" : "1 = 1", params: [] };
     }
     const effectiveOp = swapped ? swapComparisonOperator(op) : op;
-    return { sql: `memo.creator_id ${effectiveOp} ?`, params: [creatorId] };
+    const creator = ctx.attachment ? "COALESCE(memo.creator_id, attachment.creator_id)" : "memo.creator_id";
+    return { sql: `${creator} ${effectiveOp} ?`, params: [creatorId] };
   }
 
   private async compileIn(leftNode: AstNode, rightNode: AstNode, ctx: CompileContext): Promise<MemoFilterWhere> {
@@ -782,8 +855,9 @@ class SqlCompiler {
 
   private async resolveOperand(node: AstNode, ctx: CompileContext): Promise<Operand> {
     const field = getFieldName(node);
-    if (field && SCALAR_FIELD_SQL[field]) {
-      return { kind: "sql", sql: SCALAR_FIELD_SQL[field], params: [], field };
+    const sql = field && (ctx.attachment ? ATTACHMENT_FIELD_SQL : SCALAR_FIELD_SQL)[field];
+    if (sql) {
+      return { kind: "sql", sql, params: [], field };
     }
 
     if (node.type === "call") {
@@ -805,7 +879,7 @@ class SqlCompiler {
   }
 }
 
-export async function buildMemoFilterWhere(db: D1Database, filter: string, nowSeconds = Math.floor(Date.now() / 1000)): Promise<MemoFilterWhere> {
+export async function buildMemoFilterWhere(db: D1Database, filter: string, nowSeconds = Math.floor(Date.now() / 1000), viewer?: { id: number }): Promise<MemoFilterWhere> {
   const trimmedFilter = filter.trim();
   if (!trimmedFilter) {
     return { sql: "1 = 1", params: [] };
@@ -813,5 +887,11 @@ export async function buildMemoFilterWhere(db: D1Database, filter: string, nowSe
 
   const parser = new Parser(tokenize(trimmedFilter));
   const ast = parser.parse();
-  return new SqlCompiler().compile(ast, { db, nowSeconds });
+  return new SqlCompiler().compile(ast, { db, nowSeconds, viewer });
+}
+
+export async function buildAttachmentFilterWhere(db: D1Database, filter: string, viewer?: { id: number }): Promise<MemoFilterWhere> {
+  if (!filter.trim()) return { sql: "1 = 1", params: [] };
+  const ast = new Parser(tokenize(filter)).parse();
+  return new SqlCompiler().compile(ast, { db, nowSeconds: Math.floor(Date.now() / 1000), viewer, attachment: true });
 }

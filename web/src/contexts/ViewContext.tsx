@@ -1,25 +1,39 @@
 import { createContext, type ReactNode, useContext, useState } from "react";
+import { useLocation } from "react-router-dom";
+import { ROUTES, resolveCollectionRoute } from "@/router/routes";
 
 export type MemoTimeBasis = "create_time" | "update_time";
+
+/** Upper bound on feed columns, in display order. 1 = single reading column; 0 = as many as fit. */
+export const MAX_COLUMNS_VALUES = [1, 2, 3, 0] as const;
+export type MemoMaxColumns = (typeof MAX_COLUMNS_VALUES)[number];
 
 interface ViewState {
   orderByTimeAsc: boolean;
   timeBasis?: MemoTimeBasis;
   sortTimeField?: MemoTimeBasis;
+  fullWidth: boolean;
+  maxColumns: MemoMaxColumns;
 }
 
 interface ViewContextValue {
   orderByTimeAsc: boolean;
   timeBasis: MemoTimeBasis;
-  toggleSortOrder: () => void;
+  fullWidth: boolean;
+  maxColumns: MemoMaxColumns;
+  setOrderByTimeAsc: (value: boolean) => void;
   setTimeBasis: (field: MemoTimeBasis) => void;
+  setFullWidth: (value: boolean) => void;
+  setMaxColumns: (value: MemoMaxColumns) => void;
 }
 
 const ViewContext = createContext<ViewContextValue | null>(null);
 
 const LOCAL_STORAGE_KEY = "memos-view-setting";
 
-export function ViewProvider({ children }: { children: ReactNode }) {
+const DEFAULT_VIEW_STATE: ViewState = { orderByTimeAsc: false, fullWidth: false, maxColumns: 1 };
+
+export function ViewProvider({ children, enabled = true }: { children: ReactNode; enabled?: boolean }) {
   const getInitialState = (): ViewState => {
     try {
       const cached = localStorage.getItem(LOCAL_STORAGE_KEY);
@@ -27,19 +41,26 @@ export function ViewProvider({ children }: { children: ReactNode }) {
         const data = JSON.parse(cached) as Partial<ViewState>;
         const cachedTimeBasis = data.timeBasis ?? data.sortTimeField;
         const timeBasis = cachedTimeBasis === "create_time" || cachedTimeBasis === "update_time" ? cachedTimeBasis : undefined;
+        const maxColumns = MAX_COLUMNS_VALUES.includes(data.maxColumns as MemoMaxColumns)
+          ? (data.maxColumns as MemoMaxColumns)
+          : DEFAULT_VIEW_STATE.maxColumns;
         return {
-          orderByTimeAsc: Boolean(data.orderByTimeAsc ?? false),
+          orderByTimeAsc: Boolean(data.orderByTimeAsc ?? DEFAULT_VIEW_STATE.orderByTimeAsc),
           timeBasis,
+          fullWidth: Boolean(data.fullWidth ?? DEFAULT_VIEW_STATE.fullWidth),
+          maxColumns,
         };
       }
     } catch (error) {
       console.warn("Failed to load view settings from localStorage:", error);
     }
-    return { orderByTimeAsc: false };
+    return { ...DEFAULT_VIEW_STATE };
   };
 
   const [viewState, setViewState] = useState(getInitialState);
-  const timeBasis = viewState.timeBasis ?? "create_time";
+  // Keep the saved Timeline preferences while other views use their default presentation.
+  const activeState = enabled ? viewState : DEFAULT_VIEW_STATE;
+  const timeBasis = activeState.timeBasis ?? "create_time";
 
   const persistToStorage = (newState: ViewState) => {
     try {
@@ -49,34 +70,44 @@ export function ViewProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const toggleSortOrder = () => {
+  const updateState = (patch: Partial<ViewState>) => {
     setViewState((prev) => {
-      const newState = { ...prev, orderByTimeAsc: !prev.orderByTimeAsc };
+      const newState = { ...prev, ...patch };
       persistToStorage(newState);
       return newState;
     });
   };
 
-  const setTimeBasis = (field: MemoTimeBasis) => {
-    setViewState((prev) => {
-      const newState = { ...prev, timeBasis: field };
-      persistToStorage(newState);
-      return newState;
-    });
-  };
+  const setOrderByTimeAsc = (value: boolean) => updateState({ orderByTimeAsc: value });
+  const setTimeBasis = (field: MemoTimeBasis) => updateState({ timeBasis: field });
+  const setFullWidth = (value: boolean) => updateState({ fullWidth: value });
+  const setMaxColumns = (value: MemoMaxColumns) => updateState({ maxColumns: value });
 
   return (
     <ViewContext.Provider
       value={{
-        orderByTimeAsc: viewState.orderByTimeAsc,
+        orderByTimeAsc: activeState.orderByTimeAsc,
         timeBasis,
-        toggleSortOrder,
+        fullWidth: activeState.fullWidth,
+        maxColumns: activeState.maxColumns,
+        setOrderByTimeAsc,
         setTimeBasis,
+        setFullWidth,
+        setMaxColumns,
       }}
     >
       {children}
     </ViewContext.Provider>
   );
+}
+
+/** Timeline preferences also apply to its sidebar statistics and date filters. */
+export function TimelineViewProvider({ children }: { children: ReactNode }) {
+  const { pathname } = useLocation();
+  const route = resolveCollectionRoute(pathname);
+  const collectionPath = route.pathname.toLowerCase();
+  const enabled = route.isCollection && (collectionPath === ROUTES.HOME || collectionPath === ROUTES.EXPLORE);
+  return <ViewProvider enabled={enabled}>{children}</ViewProvider>;
 }
 
 export function useView() {

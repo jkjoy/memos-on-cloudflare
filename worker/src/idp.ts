@@ -149,6 +149,8 @@ function unwrapStoredOAuth2Config(value: unknown): Record<string, any> | undefin
     return parsedRecord.value as Record<string, any>;
   }
 
+  if (parsedRecord.oauth2Config && typeof parsedRecord.oauth2Config === "object") return parsedRecord.oauth2Config;
+  if (parsedRecord.oauth2_config && typeof parsedRecord.oauth2_config === "object") return parsedRecord.oauth2_config;
   return parsedRecord;
 }
 

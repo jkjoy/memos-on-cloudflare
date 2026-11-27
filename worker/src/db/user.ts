@@ -94,15 +94,21 @@ export async function countUsers(db: D1Database): Promise<number> {
 
 export async function createUser(
   db: D1Database,
-  data: { username: string; passwordHash: string; role: string }
+  data: { username: string; passwordHash: string; role: string; email?: string; nickname?: string }
 ): Promise<UserRow> {
   const result = await db
     .prepare(
-      "INSERT INTO user (username, password_hash, role) VALUES (?, ?, ?) RETURNING *"
+      "INSERT INTO user (username, password_hash, role, email, nickname) VALUES (?, ?, ?, ?, ?) RETURNING *"
     )
-    .bind(data.username, data.passwordHash, data.role)
+    .bind(data.username, data.passwordHash, data.role, data.email ?? "", data.nickname ?? "")
     .first<UserRow>();
   return result!;
+}
+
+export async function createInitialAdmin(db: D1Database, username: string, passwordHash: string, email = "", nickname = "") {
+  return db.prepare(
+    "INSERT INTO user (username, password_hash, role, email, nickname) SELECT ?, ?, 'ADMIN', ?, ? WHERE NOT EXISTS (SELECT 1 FROM user) RETURNING *"
+  ).bind(username, passwordHash, email, nickname).first<UserRow>();
 }
 
 export async function listUsers(

@@ -78,6 +78,25 @@ export function getWebhookUrlValidationError(rawUrl: string | undefined): string
   return undefined;
 }
 
+function signingKey(secret: string): Uint8Array<ArrayBuffer> {
+  if (secret.startsWith("whsec_")) return Uint8Array.from(atob(secret.slice(6)), (character) => character.charCodeAt(0));
+  return new Uint8Array(new TextEncoder().encode(secret));
+}
+
+export function getWebhookSecretValidationError(secret: string): string | undefined {
+  if (/[^\x20-\x7e]/.test(secret)) return "Signing secret contains invalid characters";
+  try {
+    if (secret && !signingKey(secret).length) return "Signing secret must contain a key";
+  } catch {
+    return "Signing secret has a whsec_ prefix and must contain a base64 key";
+  }
+}
+
+export function generateWebhookSigningSecret(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return `whsec_${btoa(String.fromCharCode(...bytes))}`;
+}
+
 function getActorPayload(actor: MemoWebhookActor | undefined) {
   if (!actor) {
     return undefined;
@@ -111,16 +130,29 @@ async function postWebhook(webhook: webhookDB.WebhookRow, payload: unknown) {
   const timeoutId = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
 
   try {
+    const body = JSON.stringify(payload);
+    const headers = new Headers({
+      "content-type": "application/json",
+      "user-agent": "cfmemos-webhook/1.0",
+      "x-memos-event": (payload as { type?: string }).type || "",
+      "x-memos-delivery": deliveryId,
+      "x-memos-webhook-id": String(webhook.id),
+    });
+    if (webhook.signing_secret) {
+      const messageId = `msg_${deliveryId}`;
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const algorithm = { name: "HMAC", hash: "SHA-256" };
+      const key = await crypto.subtle.importKey("raw", signingKey(webhook.signing_secret), algorithm, false, ["sign"]);
+      const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${messageId}.${timestamp}.${body}`));
+      headers.set("webhook-id", messageId);
+      headers.set("webhook-timestamp", timestamp);
+      headers.set("webhook-signature", `v1,${btoa(String.fromCharCode(...new Uint8Array(signature)))}`);
+    }
     const response = await fetch(url, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "user-agent": "cfmemos-webhook/1.0",
-        "x-memos-event": (payload as { type?: string }).type || "",
-        "x-memos-delivery": deliveryId,
-        "x-memos-webhook-id": String(webhook.id),
-      },
-      body: JSON.stringify(payload),
+      headers,
+      body,
+      redirect: "manual",
       signal: controller.signal,
     });
 

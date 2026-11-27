@@ -2,8 +2,8 @@ import { timestampDate } from "@bufbuild/protobuf/wkt";
 import dayjs from "dayjs";
 import { useMemo } from "react";
 import { type MemoTimeBasis, useView } from "@/contexts/ViewContext";
-import { State } from "@/types/proto/api/v1/common_pb";
-import type { Memo } from "@/types/proto/api/v1/memo_service_pb";
+import { State } from "@/types/proto/api/common_pb";
+import type { Memo } from "@/types/proto/api/memo_service_pb";
 
 export interface UseMemoSortingOptions {
   pinnedFirst?: boolean;
@@ -15,9 +15,23 @@ export interface UseMemoSortingResult {
   orderBy: string;
 }
 
-const getMemoSortTime = (memo: Memo, timeBasis: MemoTimeBasis): Date | undefined => {
+/** The timestamp a memo is ordered and bucketed by under `timeBasis`. */
+export const getMemoSortTime = (memo: Memo, timeBasis: MemoTimeBasis): Date | undefined => {
   const timestamp = timeBasis === "update_time" ? memo.updateTime : memo.createTime;
   return timestamp ? timestampDate(timestamp) : undefined;
+};
+
+// Moves the memo with the given name to the front of the list, above pinned
+// memos, so a freshly created memo is immediately visible. Returns the input
+// unchanged when the name is null, absent, or already first.
+export const hoistMemoToFront = (memos: Memo[], name: string | null): Memo[] => {
+  if (!name) return memos;
+  const index = memos.findIndex((memo) => memo.name === name);
+  if (index <= 0) return memos;
+  const reordered = memos.slice();
+  const [memo] = reordered.splice(index, 1);
+  reordered.unshift(memo);
+  return reordered;
 };
 
 export const useMemoSorting = (options: UseMemoSortingOptions = {}): UseMemoSortingResult => {

@@ -1,0 +1,1 @@
+ALTER TABLE webhook ADD COLUMN signing_secret TEXT NOT NULL DEFAULT '';

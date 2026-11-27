@@ -1,3 +1,6 @@
+import type { UserPayload } from "../types";
+import { getInstanceAccessMode } from "./setting";
+
 export interface MemoRow {
   id: number;
   uid: string;
@@ -9,6 +12,43 @@ export interface MemoRow {
   visibility: string;
   pinned: number;
   payload: string;
+  space_id: number | null;
+}
+
+export async function allowsAnonymousMemoAccess(db: D1Database): Promise<boolean> {
+  return (await getInstanceAccessMode(db)) === "INSTANCE_ACCESS_MODE_PUBLIC";
+}
+
+export function readableMemoCondition(user?: Pick<UserPayload, "id">) {
+  if (!user) return { sql: "memo.visibility = 'PUBLIC'", params: [] };
+  return {
+    sql: `(memo.visibility IN ('PUBLIC', 'PROTECTED')
+      OR (memo.visibility = 'PRIVATE' AND memo.creator_id = ?)
+      OR (memo.visibility = 'SPACE' AND EXISTS (
+        SELECT 1 FROM space_member WHERE space_id = memo.space_id AND user_id = ?
+      )))`,
+    params: [user.id, user.id],
+  };
+}
+
+export async function getMemoReadDeniedStatus(
+  db: D1Database,
+  memo: Pick<MemoRow, "visibility" | "creator_id" | "space_id" | "row_status">,
+  user?: UserPayload,
+  shared = false,
+): Promise<401 | 403 | 404 | undefined> {
+  if (memo.row_status === "ARCHIVED" && user?.id !== memo.creator_id && user?.role !== "ADMIN") return 404;
+  if (memo.visibility === "SPACE") {
+    if (!memo.space_id) return 404;
+    if (!user) return 401;
+    if (user.role === "ADMIN") return undefined;
+    const member = await db.prepare("SELECT 1 FROM space_member WHERE space_id = ? AND user_id = ?").bind(memo.space_id, user.id).first();
+    return member ? undefined : 403;
+  }
+  if (shared || user?.role === "ADMIN") return undefined;
+  if (memo.visibility === "PRIVATE") return user?.id === memo.creator_id ? undefined : user ? 403 : 401;
+  if (!user && (memo.visibility === "PROTECTED" || !(await allowsAnonymousMemoAccess(db)))) return 401;
+  return undefined;
 }
 
 export interface ListMemosOpts {
@@ -41,25 +81,16 @@ export async function createMemo(
     createdTs?: number;
     updatedTs?: number;
     pinned?: boolean;
+    spaceId?: number | null;
   }
 ): Promise<MemoRow> {
-  const payload = data.payload || "{}";
-  const pinned = data.pinned ? 1 : 0;
-
-  let query: string;
-  let params: (string | number)[];
-
-  if (data.createdTs && data.updatedTs) {
-    query = `INSERT INTO memo (uid, creator_id, content, visibility, payload, pinned, created_ts, updated_ts)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`;
-    params = [data.uid, data.creatorId, data.content, data.visibility, payload, pinned, data.createdTs, data.updatedTs];
-  } else {
-    query = `INSERT INTO memo (uid, creator_id, content, visibility, payload, pinned)
-             VALUES (?, ?, ?, ?, ?, ?) RETURNING *`;
-    params = [data.uid, data.creatorId, data.content, data.visibility, payload, pinned];
-  }
-
-  return (await db.prepare(query).bind(...params).first<MemoRow>())!;
+  return (await db.prepare(
+    `INSERT INTO memo (uid, creator_id, content, visibility, payload, pinned, space_id, created_ts, updated_ts)
+     VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, unixepoch()), COALESCE(?, unixepoch())) RETURNING *`
+  ).bind(
+    data.uid, data.creatorId, data.content, data.visibility, data.payload || "{}", data.pinned ? 1 : 0,
+    data.spaceId ?? null, data.createdTs ?? null, data.updatedTs ?? null,
+  ).first<MemoRow>())!;
 }
 
 export async function getMemoByUid(
@@ -74,6 +105,11 @@ export async function getMemoById(
   id: number
 ): Promise<MemoRow | null> {
   return db.prepare("SELECT * FROM memo WHERE id = ?").bind(id).first<MemoRow>();
+}
+
+export async function getMemoByToken(db: D1Database, token: string): Promise<MemoRow | null> {
+  const uid = token.replace(/^memos\//, "");
+  return (await getMemoByUid(db, uid)) ?? (/^\d+$/.test(uid) ? getMemoById(db, Number(uid)) : null);
 }
 
 export async function listMemos(
@@ -128,8 +164,9 @@ export async function listMemos(
     params.push(...(opts.filterParams || []));
   }
   if (opts.readableByUserId !== undefined) {
-    conditions.push("(visibility IN ('PUBLIC', 'PROTECTED') OR creator_id = ?)");
-    params.push(opts.readableByUserId);
+    const access = readableMemoCondition({ id: opts.readableByUserId });
+    conditions.push(access.sql);
+    params.push(...access.params);
   }
 
   const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -140,12 +177,12 @@ export async function listMemos(
 
   let orderClause = "ORDER BY pinned DESC, created_ts DESC";
   if (opts.orderBy) {
-    const allowedOrderColumns = new Set(["id", "created_ts", "updated_ts", "pinned"]);
+    const allowedOrderColumns = new Set(["id", "uid", "created_ts", "updated_ts", "pinned"]);
     const parts = opts.orderBy.split(",").map((p) => p.trim());
     const orderParts: string[] = [];
     for (const part of parts) {
-      const [field, dir] = part.split(" ");
-      const col = field === "create_time" ? "created_ts" : field === "update_time" ? "updated_ts" : field;
+      const [field, dir] = part.split(/\s+/);
+      const col = field === "create_time" ? "created_ts" : field === "update_time" ? "updated_ts" : field === "name" ? "uid" : field;
       if (allowedOrderColumns.has(col)) {
         orderParts.push(`${col} ${dir?.toUpperCase() === "ASC" ? "ASC" : "DESC"}`);
       }
@@ -158,7 +195,7 @@ export async function listMemos(
   const pageSize = opts.pageSize || 50;
   const offset = opts.offset || 0;
 
-  const dataQuery = `SELECT * FROM memo ${where} ${orderClause} LIMIT ? OFFSET ?`;
+  const dataQuery = `SELECT * FROM memo ${where} ${orderClause}, id DESC LIMIT ? OFFSET ?`;
   const allParams = [...params, pageSize, offset];
   const { results } = await db.prepare(dataQuery).bind(...allParams).all<MemoRow>();
 
@@ -176,10 +213,11 @@ export async function updateMemo(
     payload: string;
     created_ts: number;
     updated_ts: number;
+    space_id: number | null;
   }>
 ): Promise<MemoRow | null> {
   const fields: string[] = [];
-  const values: (string | number)[] = [];
+  const values: (string | number | null)[] = [];
 
   for (const [key, value] of Object.entries(data)) {
     if (value !== undefined) {
@@ -190,7 +228,7 @@ export async function updateMemo(
 
   if (fields.length === 0) return getMemoById(db, id);
 
-  if (!data.updated_ts) {
+  if (data.updated_ts === undefined) {
     fields.push("updated_ts = strftime('%s', 'now')");
   }
   values.push(id);
@@ -199,6 +237,18 @@ export async function updateMemo(
   return db.prepare(query).bind(...values).first<MemoRow>();
 }
 
-export async function deleteMemo(db: D1Database, id: number): Promise<void> {
-  await db.prepare("DELETE FROM memo WHERE id = ?").bind(id).run();
+export async function deleteMemo(db: D1Database, id: number): Promise<string[]> {
+  const subtree = `WITH RECURSIVE subtree(id, uid) AS (
+    SELECT id, uid FROM memo WHERE id = ?
+    UNION
+    SELECT memo.id, memo.uid FROM memo JOIN subtree ON json_extract(memo.payload, '$.parent') = 'memos/' || subtree.uid
+  )`;
+  const [attachments] = await db.batch<{ reference: string }>([
+    db.prepare(`${subtree} SELECT reference FROM attachment WHERE memo_id IN (SELECT id FROM subtree) AND storage_type = 'R2'`).bind(id),
+    db.prepare(`${subtree} DELETE FROM attachment WHERE memo_id IN (SELECT id FROM subtree)`).bind(id),
+    db.prepare(`${subtree} DELETE FROM memo_relation WHERE memo_id IN (SELECT id FROM subtree) OR related_memo_id IN (SELECT id FROM subtree)`).bind(id),
+    db.prepare(`${subtree} DELETE FROM reaction WHERE content_id IN (SELECT uid FROM subtree)`).bind(id),
+    db.prepare(`${subtree} DELETE FROM memo WHERE id IN (SELECT id FROM subtree)`).bind(id),
+  ]);
+  return attachments.results.map(({ reference }) => reference).filter(Boolean);
 }

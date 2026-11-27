@@ -1,97 +1,137 @@
 import { useMemo } from "react";
-import { useAuth } from "@/contexts/AuthContext";
-import { useMemoFilterContext } from "@/contexts/MemoFilterContext";
-import { buildMemoCreatorFilter } from "@/helpers/resource-names";
-import { Visibility } from "@/types/proto/api/v1/memo_service_pb";
-
-const getVisibilityName = (visibility: Visibility): string => {
-  switch (visibility) {
-    case Visibility.PUBLIC:
-      return "PUBLIC";
-    case Visibility.PROTECTED:
-      return "PROTECTED";
-    case Visibility.PRIVATE:
-      return "PRIVATE";
-    default:
-      return "PRIVATE";
-  }
-};
-
-const getShortcutId = (name: string): string => {
-  const parts = name.split("/");
-  const index = parts.lastIndexOf("shortcuts");
-  return index >= 0 ? parts[index + 1] || "" : "";
-};
+import { type MemoFilter, useMemoFilterContext } from "@/contexts/MemoFilterContext";
+import { type MemoTimeBasis, useView } from "@/contexts/ViewContext";
+import useCurrentUser from "@/hooks/useCurrentUser";
+import { useDevicePreferences } from "@/hooks/useDevicePreferences";
+import { useMemoViews } from "@/hooks/useUserQueries";
+import { buildTimestampRangeFilter, getLocalDayTimestampRange, getTimeBasisField } from "@/lib/calendar-utils";
+import { combineCELFilters, TOP_LEVEL_MEMO_FILTER } from "@/lib/cel-filter";
+import { getMemoViewId } from "@/lib/memo-views";
+import { buildMemoCreatorFilter, getVisibilityName } from "@/lib/resource-names";
+import { Visibility } from "@/types/proto/api/memo_service_pb";
 
 const escapeFilterValue = (value: string): string => JSON.stringify(value);
 
 export interface UseMemoFiltersOptions {
   creatorName?: string;
-  includeShortcuts?: boolean;
+  includeMemoViews?: boolean;
   includePinned?: boolean;
   visibilities?: Visibility[];
 }
 
-export const useMemoFilters = (options: UseMemoFiltersOptions = {}): string | undefined => {
-  const { creatorName, includeShortcuts = false, includePinned = false, visibilities } = options;
+interface BuildMemoFilterOptions {
+  creatorName?: string;
+  filters: MemoFilter[];
+  includePinned: boolean;
+  selectedMemoViewFilter?: string;
+  visibilities?: Visibility[];
+  /** Which timestamp a `displayTime` day filter selects on; defaults to creation time. */
+  timeBasis?: MemoTimeBasis;
+  /** Leaves comments out. A memo list includes them unless its filter says otherwise. */
+  topLevelOnly?: boolean;
+}
 
-  const { shortcuts } = useAuth();
-  const { filters, shortcut: currentShortcut } = useMemoFilterContext();
+export const buildMemoFilter = ({
+  creatorName,
+  filters,
+  includePinned,
+  selectedMemoViewFilter,
+  visibilities,
+  timeBasis = "create_time",
+  topLevelOnly = false,
+}: BuildMemoFilterOptions): string | undefined => {
+  const conditions: string[] = [];
 
-  // Get selected shortcut if needed
-  const selectedShortcut = useMemo(() => {
-    if (!includeShortcuts) return undefined;
-    return shortcuts.find((shortcut) => getShortcutId(shortcut.name) === currentShortcut);
-  }, [includeShortcuts, currentShortcut, shortcuts]);
+  if (topLevelOnly) {
+    conditions.push(TOP_LEVEL_MEMO_FILTER);
+  }
 
-  // Build filter
+  if (creatorName) {
+    const creatorFilter = buildMemoCreatorFilter(creatorName);
+    if (creatorFilter) {
+      conditions.push(creatorFilter);
+    }
+  }
+
+  if (selectedMemoViewFilter) {
+    conditions.push(selectedMemoViewFilter);
+  }
+
+  for (const filter of filters) {
+    if (filter.factor === "contentSearch") {
+      conditions.push(`content.contains(${escapeFilterValue(filter.value)})`);
+    } else if (filter.factor === "celSearch") {
+      conditions.push(filter.value);
+    } else if (filter.factor === "tagSearch") {
+      conditions.push(`tag in [${escapeFilterValue(filter.value)}]`);
+    } else if (filter.factor === "pinned") {
+      if (includePinned) {
+        conditions.push(`pinned`);
+      }
+    } else if (filter.factor === "property.hasLink") {
+      conditions.push(`has_link`);
+    } else if (filter.factor === "property.hasTaskList") {
+      conditions.push(`has_task_list`);
+    } else if (filter.factor === "property.hasCode") {
+      conditions.push(`has_code`);
+    } else if (filter.factor === "property.hasLocation") {
+      conditions.push(`has_location`);
+    } else if (filter.factor === "property.hasAttachments") {
+      conditions.push(`has_attachments`);
+    } else if (filter.factor === "property.hasImage") {
+      conditions.push(`has_image`);
+    } else if (filter.factor === "displayTime") {
+      const range = getLocalDayTimestampRange(filter.value);
+      if (range) {
+        conditions.push(buildTimestampRangeFilter(getTimeBasisField(timeBasis), range));
+      }
+    }
+  }
+
+  if (visibilities && visibilities.length > 0) {
+    const visibilityValues = visibilities.map((visibility) => `"${getVisibilityName(visibility)}"`).join(", ");
+    conditions.push(`visibility in [${visibilityValues}]`);
+  }
+
+  return combineCELFilters(...conditions);
+};
+
+/** The filter term that keeps comments out of a memo list or its statistics, unless the viewer chose to include them. */
+export const useCommentScopeFilter = (): string | undefined => {
+  const { includeComments } = useDevicePreferences();
+  return includeComments ? undefined : TOP_LEVEL_MEMO_FILTER;
+};
+
+/** Stored CEL filter of the saved View selected in the sidebar. */
+export const useSelectedMemoViewFilter = (): string | undefined => {
+  const currentUser = useCurrentUser();
+  const { memoView } = useMemoFilterContext();
+  const { data: memoViews = [] } = useMemoViews(currentUser?.name);
   return useMemo(() => {
-    const conditions: string[] = [];
+    return memoViews.find((view) => getMemoViewId(view.name) === memoView)?.filter;
+  }, [memoView, memoViews]);
+};
 
-    // Add creator filter if provided
-    if (creatorName) {
-      const creatorFilter = buildMemoCreatorFilter(creatorName);
-      if (creatorFilter) {
-        conditions.push(creatorFilter);
-      }
-    }
+export const useMemoFilters = (options: UseMemoFiltersOptions = {}): string | undefined => {
+  const { creatorName, includeMemoViews = false, includePinned = false, visibilities } = options;
 
-    // Add shortcut filter if enabled and selected
-    if (includeShortcuts && selectedShortcut?.filter) {
-      conditions.push(selectedShortcut.filter);
-    }
+  const { filters } = useMemoFilterContext();
+  const selectedMemoViewFilter = useSelectedMemoViewFilter();
+  // The sidebar calendar buckets days by this basis, so a picked day must select on it too.
+  const { timeBasis } = useView();
+  const { includeComments } = useDevicePreferences();
 
-    // Add active filters from context
-    for (const filter of filters) {
-      if (filter.factor === "contentSearch") {
-        conditions.push(`content.contains(${escapeFilterValue(filter.value)})`);
-      } else if (filter.factor === "tagSearch") {
-        conditions.push(`tag in [${escapeFilterValue(filter.value)}]`);
-      } else if (filter.factor === "pinned") {
-        if (includePinned) {
-          conditions.push(`pinned`);
-        }
-      } else if (filter.factor === "property.hasLink") {
-        conditions.push(`has_link`);
-      } else if (filter.factor === "property.hasTaskList") {
-        conditions.push(`has_task_list`);
-      } else if (filter.factor === "property.hasCode") {
-        conditions.push(`has_code`);
-      } else if (filter.factor === "displayTime") {
-        const [year, month, day] = filter.value.split("-").map(Number);
-        const startOfDay = new Date(year, month - 1, day).getTime() / 1000;
-        const endOfDay = startOfDay + 60 * 60 * 24;
-
-        conditions.push(`created_ts >= ${startOfDay} && created_ts < ${endOfDay}`);
-      }
-    }
-
-    // Add visibility filter if specified
-    if (visibilities && visibilities.length > 0) {
-      const visibilityValues = visibilities.map((v) => `"${getVisibilityName(v)}"`).join(", ");
-      conditions.push(`visibility in [${visibilityValues}]`);
-    }
-
-    return conditions.length > 0 ? conditions.join(" && ") : undefined;
-  }, [creatorName, includeShortcuts, includePinned, visibilities, selectedShortcut, filters]);
+  return useMemo(
+    () =>
+      buildMemoFilter({
+        creatorName,
+        filters,
+        includePinned,
+        selectedMemoViewFilter: includeMemoViews ? selectedMemoViewFilter : undefined,
+        visibilities,
+        timeBasis,
+        topLevelOnly: !includeComments,
+      }),
+    [creatorName, filters, includePinned, includeMemoViews, selectedMemoViewFilter, visibilities, timeBasis, includeComments],
+  );
 };

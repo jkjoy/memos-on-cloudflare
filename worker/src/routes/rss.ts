@@ -52,6 +52,7 @@ async function resolveCreators(db: D1Database, memos: memoDB.MemoRow[]): Promise
 }
 
 rssRoutes.get("/:username/rss.xml", async (c) => {
+  if (!await memoDB.allowsAnonymousMemoAccess(c.env.DB)) return c.text("Authentication required", 401);
   const username = c.req.param("username");
   const user = await findUserByUsername(c.env.DB, username);
   if (!user) {
@@ -106,6 +107,7 @@ ${items.join("\n")}
 });
 
 exploreRssRoutes.get("/rss.xml", async (c) => {
+  if (!await memoDB.allowsAnonymousMemoAccess(c.env.DB)) return c.text("Authentication required", 401);
   const { memos } = await memoDB.listMemos(c.env.DB, {
     visibility: "PUBLIC",
     rowStatus: "NORMAL",

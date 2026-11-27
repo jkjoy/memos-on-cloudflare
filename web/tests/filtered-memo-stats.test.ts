@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Mock dependencies BEFORE importing the hook under test.
 vi.mock("@/hooks/useUserQueries", () => ({
+  useAllUserStats: vi.fn(),
   useUserStats: vi.fn(),
 }));
 vi.mock("@/hooks/useMemoQueries", () => ({
@@ -22,26 +23,33 @@ vi.mock("@/contexts/ViewContext", async () => {
   };
 });
 
-import { useUserStats } from "@/hooks/useUserQueries";
 import { useFilteredMemoStats } from "@/hooks/useFilteredMemoStats";
+import { useAllUserStats, useUserStats } from "@/hooks/useUserQueries";
+import { State } from "@/types/proto/api/common_pb";
 
 const wrapper = ({ children }: { children: ReactNode }) => children as never;
 
+// The hook buckets by the viewer's local calendar day, so build fixtures at
+// local noon: UTC midnight is the previous day in time zones west of UTC.
 const ts = (year: number, month: number, day: number) => ({
-  seconds: BigInt(Math.floor(Date.UTC(year, month - 1, day) / 1000)),
+  seconds: BigInt(Math.floor(new Date(year, month - 1, day, 12).getTime() / 1000)),
   nanos: 0,
 });
 
 describe("useFilteredMemoStats", () => {
   beforeEach(() => {
+    vi.mocked(useAllUserStats).mockReturnValue({
+      data: [],
+      isLoading: false,
+    } as unknown as ReturnType<typeof useAllUserStats>);
     vi.mocked(useUserStats).mockReturnValue({
       data: {
         memoCreatedTimestamps: [ts(2026, 5, 1), ts(2026, 5, 1), ts(2026, 5, 2)],
         memoUpdatedTimestamps: [ts(2026, 5, 3), ts(2026, 5, 3), ts(2026, 5, 3)],
-        tagCount: {},
+        tagCounts: {},
       },
       isLoading: false,
-    } as ReturnType<typeof useUserStats>);
+    } as unknown as ReturnType<typeof useUserStats>);
   });
 
   afterEach(() => {
@@ -52,7 +60,7 @@ describe("useFilteredMemoStats", () => {
     mockUseView.mockReturnValue({
       timeBasis: "create_time",
       orderByTimeAsc: false,
-      toggleSortOrder: vi.fn(),
+      setOrderByTimeAsc: vi.fn(),
       setTimeBasis: vi.fn(),
     });
 
@@ -66,7 +74,7 @@ describe("useFilteredMemoStats", () => {
     mockUseView.mockReturnValue({
       timeBasis: "update_time",
       orderByTimeAsc: false,
-      toggleSortOrder: vi.fn(),
+      setOrderByTimeAsc: vi.fn(),
       setTimeBasis: vi.fn(),
     });
 
@@ -83,14 +91,14 @@ describe("useFilteredMemoStats", () => {
       data: {
         memoCreatedTimestamps: [ts(2026, 5, 1)],
         memoUpdatedTimestamps: [],
-        tagCount: {},
+        tagCounts: {},
       },
       isLoading: false,
-    } as ReturnType<typeof useUserStats>);
+    } as unknown as ReturnType<typeof useUserStats>);
     mockUseView.mockReturnValue({
       timeBasis: "update_time",
       orderByTimeAsc: false,
-      toggleSortOrder: vi.fn(),
+      setOrderByTimeAsc: vi.fn(),
       setTimeBasis: vi.fn(),
     });
 
@@ -100,5 +108,86 @@ describe("useFilteredMemoStats", () => {
     expect(result.current.statistics.activityStats).toEqual({ "2026-05-01": 1 });
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
+  });
+
+  it("disables both statistics queries when deferred", () => {
+    mockUseView.mockReturnValue({
+      timeBasis: "create_time",
+      orderByTimeAsc: false,
+      setOrderByTimeAsc: vi.fn(),
+      setTimeBasis: vi.fn(),
+    });
+
+    renderHook(() => useFilteredMemoStats({ userName: "users/test", context: "collection", enabled: false }), { wrapper });
+
+    expect(useUserStats).toHaveBeenCalledWith("users/test", { enabled: false, filter: undefined });
+    expect(useAllUserStats).toHaveBeenCalledWith(expect.anything(), { enabled: false });
+  });
+
+  it("passes the selected Space filter to Home statistics", () => {
+    mockUseView.mockReturnValue({
+      timeBasis: "create_time",
+      orderByTimeAsc: false,
+      setOrderByTimeAsc: vi.fn(),
+      setTimeBasis: vi.fn(),
+    });
+    const filter = 'space == "spaces/product"';
+
+    renderHook(() => useFilteredMemoStats({ userName: "users/test", context: "home", filter }), { wrapper });
+
+    expect(useUserStats).toHaveBeenCalledWith("users/test", { enabled: true, filter });
+  });
+
+  it("scopes collection statistics to a Space without excluding readable private memos", () => {
+    mockUseView.mockReturnValue({
+      timeBasis: "create_time",
+      orderByTimeAsc: false,
+      setOrderByTimeAsc: vi.fn(),
+      setTimeBasis: vi.fn(),
+    });
+    const filter = 'space == "spaces/product"';
+
+    renderHook(() => useFilteredMemoStats({ context: "collection", filter }), { wrapper });
+
+    expect(useAllUserStats).toHaveBeenCalledWith(
+      {
+        state: State.NORMAL,
+        filter,
+      },
+      { enabled: true },
+    );
+  });
+
+  it("leaves the creator and visibility filters to access control in the All collection", () => {
+    mockUseView.mockReturnValue({
+      timeBasis: "create_time",
+      orderByTimeAsc: false,
+      setOrderByTimeAsc: vi.fn(),
+      setTimeBasis: vi.fn(),
+    });
+
+    renderHook(() => useFilteredMemoStats({ context: "collection" }), { wrapper });
+
+    expect(useAllUserStats).toHaveBeenCalledWith(
+      {
+        state: State.NORMAL,
+        filter: undefined,
+      },
+      { enabled: true },
+    );
+  });
+
+  it("supports an explicit unassigned filter", () => {
+    mockUseView.mockReturnValue({
+      timeBasis: "create_time",
+      orderByTimeAsc: false,
+      setOrderByTimeAsc: vi.fn(),
+      setTimeBasis: vi.fn(),
+    });
+    const filter = "space == null";
+
+    renderHook(() => useFilteredMemoStats({ context: "archived", filter }), { wrapper });
+
+    expect(useAllUserStats).toHaveBeenCalledWith({ state: State.ARCHIVED, filter }, { enabled: true });
   });
 });

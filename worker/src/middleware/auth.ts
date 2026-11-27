@@ -2,6 +2,7 @@ import { createMiddleware } from "hono/factory";
 import type { Env, UserPayload } from "../types";
 import { verifyAccessToken } from "../auth/jwt";
 import { hashPAT } from "../auth/pat";
+import { findUserById } from "../db/user";
 
 type AuthEnv = {
   Bindings: Env;
@@ -19,9 +20,8 @@ function extractAuthToken(headers: {
   header: (name: string) => string | undefined;
 }): string | undefined {
   const authHeader = headers.header("Authorization");
-  if (authHeader?.startsWith("Bearer ")) {
-    return authHeader.slice(7);
-  }
+  const bearer = authHeader?.match(/^Bearer\s+(\S+)$/i)?.[1];
+  if (bearer) return bearer;
 
   const xApiKey = headers.header("X-API-Key");
   if (xApiKey) {
@@ -111,18 +111,16 @@ export const authRequired = createMiddleware<AuthEnv>(async (c, next) => {
     return next();
   }
 
-  try {
-    const claims = await verifyAccessToken(token, c.env.JWT_SECRET);
-    c.set("user", {
-      id: Number(claims.sub),
-      username: claims.name,
-      role: claims.role,
-      status: claims.status,
-    });
-    return next();
-  } catch {
+  const claims = await verifyAccessToken(token, c.env.JWT_SECRET).catch(() => null);
+  if (!claims) {
     return c.json({ code: 16, message: "token has expired", details: [] }, 401);
   }
+  const user = await findUserById(c.env.DB, Number(claims.sub));
+  if (!user || user.row_status !== "NORMAL") {
+    return c.json({ code: 16, message: "user not found", details: [] }, 401);
+  }
+  c.set("user", { id: user.id, username: user.username, role: user.role, status: user.row_status });
+  return next();
 });
 
 export const authOptional = createMiddleware<AuthEnv>(async (c, next) => {
@@ -142,16 +140,10 @@ export const authOptional = createMiddleware<AuthEnv>(async (c, next) => {
         });
       }
     } else {
-      try {
-        const claims = await verifyAccessToken(token, c.env.JWT_SECRET);
-        c.set("user", {
-          id: Number(claims.sub),
-          username: claims.name,
-          role: claims.role,
-          status: claims.status,
-        });
-      } catch {
-        // Token invalid, continue without user
+      const claims = await verifyAccessToken(token, c.env.JWT_SECRET).catch(() => null);
+      const user = claims && await findUserById(c.env.DB, Number(claims.sub));
+      if (user?.row_status === "NORMAL") {
+        c.set("user", { id: user.id, username: user.username, role: user.role, status: user.row_status });
       }
     }
   }

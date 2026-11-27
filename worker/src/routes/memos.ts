@@ -1,4 +1,6 @@
 import { Hono, type Context } from "hono";
+import { checkMemoQuota } from "../db/usage";
+import { findUserById } from "../db/user";
 import type { Env, UserPayload } from "../types";
 import { authRequired, authOptional } from "../middleware/auth";
 import * as memoDB from "../db/memo";
@@ -10,6 +12,7 @@ import { createErrorBody } from "../error";
 import { deleteCachedKeys, getCachedJson, putCachedJson, sha256Hex } from "../cache";
 import { buildMemoFilterWhere, MemoFilterError } from "../filter/memo-filter";
 import { deliverMemoWebhookEvent, getWebhookActor, type MemoWebhookEventType } from "../webhook";
+import { deleteBucketKeys, formatAttachment, type AttachmentRow } from "./attachments";
 
 type MemoApp = { Bindings: Env; Variables: { user: UserPayload } };
 type MemoContext = Context<MemoApp>;
@@ -102,7 +105,7 @@ function emptyLinkMetadata(url?: string): LinkMetadata {
   };
 }
 
-function parseMemoPayload(content: string) {
+export function parseMemoPayload(content: string) {
   const tags: string[] = [];
   const tagRegex = /#([a-zA-Z0-9_一-鿿぀-ゟ゠-ヿ/\-]+)/g;
   let match;
@@ -114,6 +117,7 @@ function parseMemoPayload(content: string) {
   const hasTaskList = /- \[[ x]\]/.test(content);
   const hasCode = /```[\s\S]*?```/.test(content) || /`[^`]+`/.test(content);
   const hasIncompleteTask = /- \[ \]/.test(content);
+  const hasInlineImage = /!\[[^\]]*\]\(/.test(content);
 
   const lines = content.split("\n");
   let title = "";
@@ -127,12 +131,18 @@ function parseMemoPayload(content: string) {
 
   return {
     tags,
-    property: { hasLink, hasTaskList, hasCode, hasIncompleteTask, title },
+    property: { hasLink, hasTaskList, hasCode, hasIncompleteTask, hasInlineImage, title },
   };
 }
 
-function formatMemo(memo: memoDB.MemoRow, creatorUsername?: string) {
+function memoSnippet(content: string) {
+  return content.replace(/!?\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "").replace(/`|\*\*|__/g, "").trim().slice(0, 160);
+}
+
+function formatMemo(memo: memoDB.MemoRow, creatorUsername?: string, spaceName?: string, commentCount = 0, legacy = false) {
   const payload = JSON.parse(memo.payload || "{}");
+  const property = payload.property ?? {};
   return {
     name: `memos/${memo.uid}`,
     creator: `users/${creatorUsername || memo.creator_id}`,
@@ -143,31 +153,29 @@ function formatMemo(memo: memoDB.MemoRow, creatorUsername?: string) {
     visibility: memo.visibility,
     pinned: memo.pinned === 1,
     tags: payload.tags || [],
-    property: payload.property || {},
+    property: {
+      title: property.title,
+      hasLink: property.hasLink,
+      hasTaskList: property.hasTaskList,
+      hasCode: property.hasCode,
+      hasIncompleteTasks: property.hasIncompleteTasks ?? property.hasIncompleteTask ?? false,
+      hasInlineImage: property.hasInlineImage ?? /!\[[^\]]*\]\(/.test(memo.content),
+      ...(legacy ? { hasIncompleteTask: property.hasIncompleteTasks ?? property.hasIncompleteTask } : {}),
+    },
     location: payload.location || null,
-    parent: payload.parent || "",
+    ...(payload.parent || legacy ? { parent: payload.parent ?? "" } : {}),
+    ...(spaceName ? { space: spaceName } : {}),
+    snippet: memoSnippet(memo.content),
+    commentCount,
   };
 }
 
-function getMemoReadDeniedStatus(memo: Pick<memoDB.MemoRow, "visibility" | "creator_id">, user: UserPayload | undefined): 401 | 403 | undefined {
-  if (memo.visibility === "PRIVATE" && (!user || user.id !== memo.creator_id)) {
-    return 403;
-  }
-  if (memo.visibility === "PROTECTED" && !user) {
-    return 401;
-  }
-  return undefined;
+function getMemoReadErrorMessage(status: 401 | 403 | 404): string {
+  return status === 401 ? "Authentication required" : status === 404 ? "Memo not found" : "Permission denied";
 }
 
-function getMemoReadErrorMessage(status: 401 | 403): string {
-  return status === 401 ? "Authentication required" : "Permission denied";
-}
-
-function formatMemoRelationSnippet(memo: Pick<memoDB.MemoRow, "uid" | "content" | "visibility" | "creator_id"> | undefined, user: UserPayload | undefined) {
-  if (!memo || getMemoReadDeniedStatus(memo, user)) {
-    return undefined;
-  }
-  return { name: `memos/${memo.uid}`, snippet: memo.content.slice(0, 120) };
+function formatMemoRelationSnippet(memo: Pick<memoDB.MemoRow, "uid" | "content">, includeSnippet: boolean) {
+  return { name: `memos/${memo.uid}`, ...(includeSnippet ? { snippet: memoSnippet(memo.content) } : {}) };
 }
 
 function createPlaceholders(count: number) {
@@ -182,50 +190,33 @@ function chunkValues<T>(values: T[], size: number): T[][] {
   return chunks;
 }
 
-async function getMemoAttachments(db: D1Database, memoId: number, memoUid: string) {
-  const { results } = await db.prepare("SELECT * FROM attachment WHERE memo_id = ? ORDER BY created_ts ASC").bind(memoId).all<any>();
-  return results.map((att) => ({
-    id: att.id,
-    name: `attachments/${att.uid}`,
-    uid: att.uid,
-    createTime: new Date(att.created_ts * 1000).toISOString(),
-    updateTime: new Date((att.updated_ts || att.created_ts) * 1000).toISOString(),
-    filename: att.filename,
-    type: att.type,
-    size: att.size,
-    memo: `memos/${memoUid}`,
-    externalLink: "",
-    motionMedia: (() => {
-      try {
-        return att.payload ? JSON.parse(att.payload).motionMedia : undefined;
-      } catch {
-        return undefined;
-      }
-    })(),
-  }));
+async function getMemoAttachments(db: D1Database, memoId: number, memoUid: string, legacy = false) {
+  const { results } = await db.prepare(
+    "SELECT attachment.*, user.username AS creator_username FROM attachment LEFT JOIN user ON user.id = attachment.creator_id WHERE memo_id = ? ORDER BY attachment.created_ts ASC",
+  ).bind(memoId).all<AttachmentRow>();
+  return results.map((attachment) => formatAttachment(attachment, memoUid, legacy));
 }
 
 async function getMemoRelations(db: D1Database, memoId: number, user?: UserPayload) {
-  const relations = await relationDB.listRelations(db, memoId);
-  const relationMemoMap = await getMemoSnippetMapByIds(db, relations.flatMap((relation) => [relation.memo_id, relation.related_memo_id]));
-  const resolved = relations.map((relation) => {
+  const relations = (await relationDB.listRelations(db, memoId)).filter((relation) => relation.type === "REFERENCE");
+  const relationMemoMap = await getMemoSnippetMapByIds(db, relations.flatMap((relation) => [relation.memo_id, relation.related_memo_id]), user);
+  return relations.flatMap((relation) => {
     const memo = relationMemoMap.get(relation.memo_id);
     const relatedMemo = relationMemoMap.get(relation.related_memo_id);
-    const formattedRelation = {
-      memo: formatMemoRelationSnippet(memo, user),
-      relatedMemo: formatMemoRelationSnippet(relatedMemo, user),
+    if (!memo || !relatedMemo) return [];
+    return [{
+      memo: formatMemoRelationSnippet(memo, true),
+      relatedMemo: formatMemoRelationSnippet(relatedMemo, true),
       type: relation.type,
-    };
-    return formattedRelation.memo && formattedRelation.relatedMemo ? formattedRelation : undefined;
+    }];
   });
-  return resolved.filter((relation) => relation !== undefined);
 }
 
-function formatReaction(reaction: reactionDB.ReactionRow, creatorUsername?: string) {
+function formatReaction(reaction: reactionDB.ReactionRow, creatorUsername?: string, legacy = false) {
   return {
-    id: reaction.id,
+    name: `memos/${reaction.content_id}/reactions/${reaction.id}`,
     creator: `users/${creatorUsername || reaction.creator_id}`,
-    contentId: reaction.content_id,
+    ...(legacy ? { id: reaction.id, contentId: reaction.content_id } : {}),
     reactionType: reaction.reaction_type,
     createTime: new Date(reaction.created_ts * 1000).toISOString(),
   };
@@ -236,7 +227,7 @@ async function resolveUsernamesByIds(db: D1Database, ids: number[]): Promise<Map
   const usernameMap = new Map<number, string>();
   if (uniqueIds.length === 0) return usernameMap;
 
-  for (const chunk of chunkValues(uniqueIds, 900)) {
+  for (const chunk of chunkValues(uniqueIds, 90)) {
     const { results } = await db.prepare(
       `SELECT id, username FROM user WHERE id IN (${createPlaceholders(chunk.length)})`
     ).bind(...chunk).all<{ id: number; username: string }>();
@@ -248,29 +239,31 @@ async function resolveUsernamesByIds(db: D1Database, ids: number[]): Promise<Map
   return usernameMap;
 }
 
-async function getMemoReactions(db: D1Database, memoUid: string) {
+async function getMemoReactions(db: D1Database, memoUid: string, legacy = false) {
   const reactions = await reactionDB.listReactions(db, memoUid);
   const usernameMap = await resolveUsernamesByIds(db, reactions.map((r) => r.creator_id));
-  return reactions.map((r) => formatReaction(r, usernameMap.get(r.creator_id)));
+  return reactions.map((r) => formatReaction(r, usernameMap.get(r.creator_id), legacy));
 }
 
-function formatShare(share: shareDB.ShareRow, memoUid: string) {
+function formatShare(share: shareDB.ShareRow, memoUid: string, legacy = false) {
   return {
     name: `memos/${memoUid}/shares/${share.uid}`,
-    uid: share.uid,
+    ...(legacy ? { uid: share.uid } : {}),
     createTime: new Date(share.created_ts * 1000).toISOString(),
-    expireTime: share.expires_ts ? new Date(share.expires_ts * 1000).toISOString() : null,
+    ...(share.expires_ts ? { expireTime: new Date(share.expires_ts * 1000).toISOString() } : {}),
   };
 }
 
-async function enrichMemo(db: D1Database, memo: memoDB.MemoRow, creatorUsername?: string, user?: UserPayload) {
-  const [attachments, relations, reactions] = await Promise.all([
-    getMemoAttachments(db, memo.id, memo.uid),
+async function enrichMemo(db: D1Database, memo: memoDB.MemoRow, creatorUsername?: string, user?: UserPayload, legacy = false) {
+  const [attachments, relations, reactions, counts, spaces] = await Promise.all([
+    getMemoAttachments(db, memo.id, memo.uid, legacy),
     getMemoRelations(db, memo.id, user),
-    getMemoReactions(db, memo.uid),
+    getMemoReactions(db, memo.uid, legacy),
+    countMemoComments(db, [memo], user),
+    getVisibleSpaceNames(db, [memo], user),
   ]);
   return {
-    ...formatMemo(memo, creatorUsername),
+    ...formatMemo(memo, creatorUsername, spaces.get(memo.id), counts.get(memo.uid), legacy),
     attachments,
     relations,
     reactions,
@@ -282,11 +275,12 @@ async function resolveCreatorUsernames(db: D1Database, memos: memoDB.MemoRow[]):
 }
 
 async function listAttachmentRowsByMemoIds(db: D1Database, memoIds: number[]) {
-  const rows: any[] = [];
-  for (const chunk of chunkValues(memoIds, 900)) {
+  const rows: AttachmentRow[] = [];
+  for (const chunk of chunkValues(memoIds, 90)) {
     const { results } = await db.prepare(
-      `SELECT * FROM attachment WHERE memo_id IN (${createPlaceholders(chunk.length)}) ORDER BY memo_id ASC, created_ts ASC`
-    ).bind(...chunk).all<any>();
+      `SELECT attachment.*, user.username AS creator_username FROM attachment LEFT JOIN user ON user.id = attachment.creator_id
+       WHERE memo_id IN (${createPlaceholders(chunk.length)}) ORDER BY memo_id ASC, attachment.created_ts ASC`
+    ).bind(...chunk).all<AttachmentRow>();
     rows.push(...results);
   }
   return rows;
@@ -294,10 +288,10 @@ async function listAttachmentRowsByMemoIds(db: D1Database, memoIds: number[]) {
 
 async function listRelationRowsByMemoIds(db: D1Database, memoIds: number[]) {
   const rows: relationDB.RelationRow[] = [];
-  for (const chunk of chunkValues(memoIds, 450)) {
+  for (const chunk of chunkValues(memoIds, 45)) {
     const placeholders = createPlaceholders(chunk.length);
     const { results } = await db.prepare(
-      `SELECT * FROM memo_relation WHERE memo_id IN (${placeholders}) OR related_memo_id IN (${placeholders})`
+      `SELECT * FROM memo_relation WHERE type = 'REFERENCE' AND (memo_id IN (${placeholders}) OR related_memo_id IN (${placeholders}))`
     ).bind(...chunk, ...chunk).all<relationDB.RelationRow>();
     rows.push(...results);
   }
@@ -306,7 +300,7 @@ async function listRelationRowsByMemoIds(db: D1Database, memoIds: number[]) {
 
 async function listReactionRowsByContentIds(db: D1Database, contentIds: string[]) {
   const rows: reactionDB.ReactionRow[] = [];
-  for (const chunk of chunkValues(contentIds, 900)) {
+  for (const chunk of chunkValues(contentIds, 90)) {
     const { results } = await db.prepare(
       `SELECT * FROM reaction WHERE content_id IN (${createPlaceholders(chunk.length)}) ORDER BY content_id ASC, created_ts ASC`
     ).bind(...chunk).all<reactionDB.ReactionRow>();
@@ -315,17 +309,20 @@ async function listReactionRowsByContentIds(db: D1Database, contentIds: string[]
   return rows;
 }
 
-async function getMemoSnippetMapByIds(db: D1Database, memoIds: number[]) {
-  const memoMap = new Map<number, Pick<memoDB.MemoRow, "uid" | "content" | "visibility" | "creator_id">>();
+async function getMemoSnippetMapByIds(db: D1Database, memoIds: number[], user?: UserPayload) {
+  const memoMap = new Map<number, Pick<memoDB.MemoRow, "uid" | "content">>();
   const uniqueIds = [...new Set(memoIds)];
   if (uniqueIds.length === 0) {
     return memoMap;
   }
 
-  for (const chunk of chunkValues(uniqueIds, 900)) {
+  if (!user && !(await memoDB.allowsAnonymousMemoAccess(db))) return memoMap;
+  const access = memoDB.readableMemoCondition(user);
+  for (const chunk of chunkValues(uniqueIds, 90)) {
     const { results } = await db.prepare(
-      `SELECT id, uid, content, visibility, creator_id FROM memo WHERE id IN (${createPlaceholders(chunk.length)})`
-    ).bind(...chunk).all<memoDB.MemoRow>();
+      `SELECT id, uid, content FROM memo WHERE id IN (${createPlaceholders(chunk.length)})
+       ${user?.role === "ADMIN" ? "" : `AND ${access.sql} AND (row_status = 'NORMAL' OR creator_id = ?)`}`
+    ).bind(...chunk, ...(user?.role === "ADMIN" ? [] : [...access.params, user?.id ?? 0])).all<Pick<memoDB.MemoRow, "id" | "uid" | "content">>();
     for (const memo of results) {
       memoMap.set(memo.id, memo);
     }
@@ -333,25 +330,28 @@ async function getMemoSnippetMapByIds(db: D1Database, memoIds: number[]) {
   return memoMap;
 }
 
-async function getMemoRowMapByIds(db: D1Database, memoIds: number[]) {
-  const memoMap = new Map<number, memoDB.MemoRow>();
-  const uniqueIds = [...new Set(memoIds)].filter((id) => Number.isFinite(id));
-  if (uniqueIds.length === 0) {
-    return memoMap;
-  }
-
-  for (const chunk of chunkValues(uniqueIds, 900)) {
-    const { results } = await db.prepare(
-      `SELECT * FROM memo WHERE id IN (${createPlaceholders(chunk.length)})`
-    ).bind(...chunk).all<memoDB.MemoRow>();
-    for (const memo of results) {
-      memoMap.set(memo.id, memo);
-    }
-  }
-  return memoMap;
+async function countMemoComments(db: D1Database, memos: memoDB.MemoRow[], user?: UserPayload) {
+  if (!user && !(await memoDB.allowsAnonymousMemoAccess(db))) return new Map<string, number>();
+  const access = memoDB.readableMemoCondition(user);
+  const { results } = await db.prepare(
+    `SELECT json_extract(memo.payload, '$.parent') AS parent, COUNT(*) AS total FROM memo
+     WHERE row_status = 'NORMAL' AND json_extract(memo.payload, '$.parent') IN (SELECT value FROM json_each(?))
+       AND ${access.sql} GROUP BY parent`,
+  ).bind(JSON.stringify(memos.map((memo) => `memos/${memo.uid}`)), ...access.params).all<{ parent: string; total: number }>();
+  return new Map(results.map(({ parent, total }) => [parent.slice(6), total]));
 }
 
-async function enrichMemos(db: D1Database, memos: memoDB.MemoRow[], creatorUsernameMap?: Map<number, string>, user?: UserPayload) {
+async function getVisibleSpaceNames(db: D1Database, memos: memoDB.MemoRow[], user?: UserPayload) {
+  if (!user || !memos.some((memo) => memo.space_id)) return new Map<number, string>();
+  const { results } = await db.prepare(
+    `SELECT memo.id, space.uid FROM memo JOIN space ON space.id = memo.space_id
+     WHERE memo.id IN (SELECT value FROM json_each(?)) AND (
+       ? OR memo.creator_id = ? OR EXISTS (SELECT 1 FROM space_member WHERE space_id = memo.space_id AND user_id = ?))`,
+  ).bind(JSON.stringify(memos.map((memo) => memo.id)), user.role === "ADMIN" ? 1 : 0, user.id, user.id).all<{ id: number; uid: string }>();
+  return new Map(results.map(({ id, uid }) => [id, `spaces/${uid}`]));
+}
+
+async function enrichMemos(db: D1Database, memos: memoDB.MemoRow[], creatorUsernameMap?: Map<number, string>, user?: UserPayload, legacy = false) {
   if (memos.length === 0) {
     return [];
   }
@@ -365,54 +365,39 @@ async function enrichMemos(db: D1Database, memos: memoDB.MemoRow[], creatorUsern
     attachmentRows,
     relationRows,
     reactionRows,
+    counts,
+    spaces,
   ] = await Promise.all([
     listAttachmentRowsByMemoIds(db, memoIds),
     listRelationRowsByMemoIds(db, memoIds),
     listReactionRowsByContentIds(db, memoUids),
+    countMemoComments(db, memos, user),
+    getVisibleSpaceNames(db, memos, user),
   ]);
 
-  const attachmentsByMemoId = new Map<number, any[]>();
+  const attachmentsByMemoId = new Map<number, ReturnType<typeof formatAttachment>[]>();
   for (const att of attachmentRows) {
+    if (att.memo_id === null) continue;
     const memoUid = memoUidById.get(att.memo_id);
     if (!memoUid) continue;
     const attachments = attachmentsByMemoId.get(att.memo_id) || [];
-    attachments.push({
-      id: att.id,
-      name: `attachments/${att.uid}`,
-      uid: att.uid,
-      createTime: new Date(att.created_ts * 1000).toISOString(),
-      updateTime: new Date((att.updated_ts || att.created_ts) * 1000).toISOString(),
-      filename: att.filename,
-      type: att.type,
-      size: att.size,
-      memo: `memos/${memoUid}`,
-      externalLink: "",
-      motionMedia: (() => {
-        try {
-          return att.payload ? JSON.parse(att.payload).motionMedia : undefined;
-        } catch {
-          return undefined;
-        }
-      })(),
-    });
+    attachments.push(formatAttachment(att, memoUid, legacy));
     attachmentsByMemoId.set(att.memo_id, attachments);
   }
 
   const relationMemoIds = relationRows.flatMap((relation) => [relation.memo_id, relation.related_memo_id]);
-  const relationMemoMap = await getMemoSnippetMapByIds(db, relationMemoIds);
+  const relationMemoMap = await getMemoSnippetMapByIds(db, relationMemoIds, user);
 
-  const relationsByMemoId = new Map<number, any[]>();
+  const relationsByMemoId = new Map<number, Awaited<ReturnType<typeof getMemoRelations>>>();
   for (const relation of relationRows) {
     const memo = relationMemoMap.get(relation.memo_id);
     const relatedMemo = relationMemoMap.get(relation.related_memo_id);
+    if (!memo || !relatedMemo) continue;
     const formattedRelation = {
-      memo: formatMemoRelationSnippet(memo, user),
-      relatedMemo: formatMemoRelationSnippet(relatedMemo, user),
+      memo: formatMemoRelationSnippet(memo, false),
+      relatedMemo: formatMemoRelationSnippet(relatedMemo, false),
       type: relation.type,
     };
-    if (!formattedRelation.memo || !formattedRelation.relatedMemo) {
-      continue;
-    }
 
     if (memoIdSet.has(relation.memo_id)) {
       const relations = relationsByMemoId.get(relation.memo_id) || [];
@@ -430,12 +415,12 @@ async function enrichMemos(db: D1Database, memos: memoDB.MemoRow[], creatorUsern
   const reactionsByContentId = new Map<string, ReturnType<typeof formatReaction>[]>();
   for (const reaction of reactionRows) {
     const reactions = reactionsByContentId.get(reaction.content_id) || [];
-    reactions.push(formatReaction(reaction, reactionUsernameMap.get(reaction.creator_id)));
+    reactions.push(formatReaction(reaction, reactionUsernameMap.get(reaction.creator_id), legacy));
     reactionsByContentId.set(reaction.content_id, reactions);
   }
 
   return memos.map((memo) => ({
-    ...formatMemo(memo, creatorUsernameMap?.get(memo.creator_id)),
+    ...formatMemo(memo, creatorUsernameMap?.get(memo.creator_id), spaces.get(memo.id), counts.get(memo.uid), legacy),
     attachments: attachmentsByMemoId.get(memo.id) || [],
     relations: relationsByMemoId.get(memo.id) || [],
     reactions: reactionsByContentId.get(memo.uid) || [],
@@ -518,14 +503,14 @@ async function getLinkMetadata(env: Env, url: string, includeUrl = false): Promi
   return includeUrl ? { ...metadata, url } : metadata;
 }
 
-async function resolveAttachmentIds(db: D1Database, user: UserPayload, references: unknown[]): Promise<number[]> {
+async function resolveAttachmentIds(db: D1Database, user: UserPayload, references: unknown[], memo?: memoDB.MemoRow) {
   const ids: number[] = [];
   const seen = new Set<number>();
   const tokens: string[] = [];
 
   for (const referenceValue of references) {
     const reference = getAttachmentReference(referenceValue);
-    if (!reference) continue;
+    if (!reference) return { error: "Invalid attachment name", status: 400 as const };
 
     const token = reference.startsWith("attachments/") ? reference.slice("attachments/".length) : reference;
     tokens.push(token);
@@ -536,10 +521,11 @@ async function resolveAttachmentIds(db: D1Database, user: UserPayload, reference
     return ids;
   }
 
-  const rowsByUid = new Map<string, { id: number; uid: string; creator_id: number }>();
-  const rowsById = new Map<number, { id: number; uid: string; creator_id: number }>();
+  type AttachmentBinding = Pick<AttachmentRow, "id" | "uid" | "creator_id" | "memo_id">;
+  const rowsByUid = new Map<string, AttachmentBinding>();
+  const rowsById = new Map<number, AttachmentBinding>();
 
-  for (const tokenChunk of chunkValues(uniqueTokens, 450)) {
+  for (const tokenChunk of chunkValues(uniqueTokens, 45)) {
     const numericIds = tokenChunk
       .map((token) => Number(token))
       .filter((id) => Number.isInteger(id) && id > 0);
@@ -553,8 +539,8 @@ async function resolveAttachmentIds(db: D1Database, user: UserPayload, reference
     }
 
     const { results } = await db.prepare(
-      `SELECT id, uid, creator_id FROM attachment WHERE ${conditions.join(" OR ")}`
-    ).bind(...params).all<{ id: number; uid: string; creator_id: number }>();
+      `SELECT id, uid, creator_id, memo_id FROM attachment WHERE ${conditions.join(" OR ")}`
+    ).bind(...params).all<AttachmentBinding>();
 
     for (const row of results) {
       rowsByUid.set(row.uid, row);
@@ -564,8 +550,11 @@ async function resolveAttachmentIds(db: D1Database, user: UserPayload, reference
 
   for (const token of tokens) {
     const row = rowsByUid.get(token) || rowsById.get(Number(token));
-    if (!row) continue;
-    if (row.creator_id !== user.id && user.role !== "ADMIN") continue;
+    const boundToTarget = Boolean(row && memo && row.memo_id === memo.id);
+    if (!row || (!boundToTarget && row.creator_id !== (memo?.creator_id ?? user.id) && !(user.role === "ADMIN" && row.creator_id === user.id))) {
+      return { error: "Attachment not found", status: 404 as const };
+    }
+    if (row.memo_id !== null && !boundToTarget) return { error: "Attachment already belongs to another memo", status: 409 as const };
     if (!seen.has(row.id)) {
       ids.push(row.id);
       seen.add(row.id);
@@ -575,33 +564,83 @@ async function resolveAttachmentIds(db: D1Database, user: UserPayload, reference
   return ids;
 }
 
-async function setMemoAttachments(db: D1Database, memoId: number, user: UserPayload, references: unknown[]) {
-  const attachmentIds = await resolveAttachmentIds(db, user, references);
-
-  await db.prepare("UPDATE attachment SET memo_id = NULL WHERE memo_id = ?").bind(memoId).run();
-  if (attachmentIds.length === 0) {
-    return;
-  }
-
-  for (const chunk of chunkValues(attachmentIds, 900)) {
-    const placeholders = createPlaceholders(chunk.length);
-    if (user.role === "ADMIN") {
-      await db.prepare(`UPDATE attachment SET memo_id = ? WHERE id IN (${placeholders})`).bind(memoId, ...chunk).run();
-    } else {
-      await db.prepare(`UPDATE attachment SET memo_id = ? WHERE id IN (${placeholders}) AND creator_id = ?`).bind(memoId, ...chunk, user.id).run();
-    }
-  }
+async function checkMemoAttachmentRemoval(db: D1Database, memo: memoDB.MemoRow, user: UserPayload, attachmentIds: number[]) {
+  if (user.role === "ADMIN") return true;
+  const foreign = await db.prepare(
+    "SELECT 1 FROM attachment WHERE memo_id = ? AND creator_id != ? AND id NOT IN (SELECT value FROM json_each(?))",
+  ).bind(memo.id, user.id, JSON.stringify(attachmentIds)).first();
+  return !foreign;
 }
 
-// Create memo
-memoRoutes.post("/", authRequired, async (c) => {
-  const user = c.get("user");
-  const body = await c.req.json();
-  const { content, visibility, createTime, updateTime, location } = body;
+async function setMemoAttachments(db: D1Database, memoId: number, user: UserPayload, attachmentIds: number[]) {
+  await db.batch([
+    db.prepare(
+      "UPDATE attachment SET memo_id = NULL WHERE memo_id = ? AND id NOT IN (SELECT value FROM json_each(?)) AND (? OR creator_id = ?)",
+    ).bind(memoId, JSON.stringify(attachmentIds), user.role === "ADMIN" ? 1 : 0, user.id),
+    db.prepare(
+      "UPDATE attachment SET memo_id = ? WHERE id IN (SELECT value FROM json_each(?)) AND (memo_id IS NULL OR memo_id = ?)"
+    ).bind(memoId, JSON.stringify(attachmentIds), memoId),
+  ]);
+}
 
-  if (!content && content !== "") {
-    return c.json({ error: "Content is required" }, 400);
+const visibilities = new Set(["PRIVATE", "PROTECTED", "PUBLIC", "SPACE"]);
+
+async function resolveMemoSpace(db: D1Database, name: string, user: UserPayload) {
+  return db.prepare(
+    `SELECT id FROM space WHERE uid = ? AND (
+      ? OR EXISTS (SELECT 1 FROM space_member WHERE space_id = space.id AND user_id = ?))`,
+  ).bind(name.slice("spaces/".length), user.role === "ADMIN" ? 1 : 0, user.id).first<{ id: number }>();
+}
+
+async function canWriteMemoPlacement(db: D1Database, memo: memoDB.MemoRow, user: UserPayload) {
+  if (!memo.space_id || user.role === "ADMIN") return true;
+  return Boolean(await db.prepare(
+    "SELECT 1 FROM space_member WHERE space_id = ? AND user_id = ?"
+  ).bind(memo.space_id, user.id).first());
+}
+
+type MemoRelationInput = { relatedMemoId?: number; relatedMemo?: { name?: string }; type?: string };
+
+async function resolveMemoRelations(db: D1Database, user: UserPayload, relations: MemoRelationInput[]) {
+  const targets = await Promise.all(relations.map(async (relation) => {
+    const token = relation.relatedMemo?.name ?? relation.relatedMemoId;
+    if (!token || (relation.type && relation.type !== "REFERENCE" && relation.type !== "TYPE_UNSPECIFIED")) return null;
+    const memo = await memoDB.getMemoByToken(db, String(token));
+    if (!memo || await memoDB.getMemoReadDeniedStatus(db, memo, user)) return null;
+    return { relatedMemoId: memo.id, type: "REFERENCE" };
+  }));
+  return targets.every((target) => target !== null) ? targets : null;
+}
+
+async function createMemo(c: MemoContext, legacyParent?: string) {
+  const user = c.get("user");
+  const legacy = c.req.path.startsWith("/api/v1/");
+  const request = await c.req.json();
+  const body = request.memo ?? request;
+  const { createTime, updateTime, location } = body;
+  const parent = legacyParent ?? body.parent;
+  const parentMemo = parent ? await memoDB.getMemoByToken(c.env.DB, parent) : null;
+
+  if (parent && !parentMemo) return c.json({ error: "Parent memo not found" }, 404);
+  if (parentMemo) {
+    const denied = await memoDB.getMemoReadDeniedStatus(c.env.DB, parentMemo, user);
+    if (denied) return c.json({ error: getMemoReadErrorMessage(denied) }, denied);
+    if (parentMemo.row_status === "ARCHIVED") return c.json({ error: "Cannot comment on an archived memo" }, 409);
   }
+  const content = body.content ?? "";
+  if (typeof content !== "string") return c.json({ error: "Content must be a string" }, 400);
+  const quota = await checkMemoQuota(c.env.DB, user, getUtf8ByteLength(content), true);
+  if (quota) return c.json(quota, 429);
+  const visibility = body.visibility && body.visibility !== "VISIBILITY_UNSPECIFIED"
+    ? body.visibility
+    : legacyParent && parentMemo ? parentMemo.visibility : "PRIVATE";
+  if (!visibilities.has(visibility)) return c.json({ error: "Invalid visibility" }, 400);
+  const spaceName = body.space ?? (legacyParent && visibility === "SPACE" && parentMemo
+    ? (await getVisibleSpaceNames(c.env.DB, [parentMemo], user)).get(parentMemo.id) : undefined);
+  if (spaceName && !/^spaces\/[^/]+$/.test(spaceName)) return c.json({ error: "Invalid space name" }, 400);
+  const space = spaceName ? await resolveMemoSpace(c.env.DB, spaceName, user) : null;
+  if (spaceName && !space) return c.json({ error: "Space not found" }, 404);
+  if (visibility === "SPACE" && !space) return c.json({ error: "SPACE visibility requires a space" }, 400);
 
   const contentLengthLimit = await getMemoContentLengthLimit(c.env.DB);
   if (contentLengthLimit > 0 && getUtf8ByteLength(content || "") > contentLengthLimit) {
@@ -614,49 +653,91 @@ memoRoutes.post("/", authRequired, async (c) => {
     );
   }
 
-  const uid = generateUid();
+  const explicitUid = c.req.query("memoId") || c.req.query("memo_id") || request.memoId;
+  if (explicitUid && !/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,34}[a-zA-Z0-9])?$/.test(explicitUid)) {
+    return c.json({ error: "Invalid memo ID" }, 400);
+  }
+  const uid = explicitUid || generateUid();
+  if (explicitUid && await memoDB.getMemoByUid(c.env.DB, uid)) return c.json({ error: "Memo already exists" }, 409);
+  const relations = await resolveMemoRelations(c.env.DB, user, body.relations ?? []);
+  if (!relations) return c.json({ error: "Invalid or inaccessible memo relation" }, 400);
+  const attachmentIds = await resolveAttachmentIds(c.env.DB, user, body.attachments ?? []);
+  if (!Array.isArray(attachmentIds)) return c.json({ error: attachmentIds.error }, attachmentIds.status);
   const payload = {
-    ...parseMemoPayload(content || ""),
+    ...parseMemoPayload(content),
     ...(location ? { location } : {}),
+    ...(parentMemo ? { parent: `memos/${parentMemo.uid}` } : {}),
   };
 
   const createdTs = createTime ? Math.floor(new Date(createTime).getTime() / 1000) : undefined;
   const updatedTs = updateTime ? Math.floor(new Date(updateTime).getTime() / 1000) : undefined;
+  if (Number.isNaN(createdTs) || Number.isNaN(updatedTs)) return c.json({ error: "Invalid memo timestamp" }, 400);
 
   const memo = await memoDB.createMemo(c.env.DB, {
     uid,
     creatorId: user.id,
-    content: content || "",
-    visibility: visibility || "PRIVATE",
+    content,
+    visibility,
+    spaceId: space?.id,
     payload: JSON.stringify(payload),
     createdTs,
     updatedTs,
   });
 
-  if (Array.isArray(body.attachments) && body.attachments.length > 0) {
-    await setMemoAttachments(c.env.DB, memo.id, user, body.attachments);
+  if (attachmentIds.length > 0) {
+    await setMemoAttachments(c.env.DB, memo.id, user, attachmentIds);
+  }
+  if (relations.length > 0) await relationDB.setRelations(c.env.DB, memo.id, relations);
+
+  if (parentMemo && parentMemo.creator_id !== user.id) {
+    const parentCreator = await c.env.DB.prepare("SELECT id, username, role, row_status FROM user WHERE id = ?")
+      .bind(parentMemo.creator_id).first<{ id: number; username: string; role: string; row_status: string }>();
+    if (parentCreator?.row_status === "NORMAL" && !(await memoDB.getMemoReadDeniedStatus(
+      c.env.DB, memo, { ...parentCreator, status: parentCreator.row_status },
+    ))) {
+      const message = JSON.stringify({
+        type: "MEMO_COMMENT",
+        memo: `memos/${memo.uid}`,
+        relatedMemo: `memos/${parentMemo.uid}`,
+        memoSnippet: memoSnippet(memo.content),
+        relatedMemoSnippet: memoSnippet(parentMemo.content),
+      });
+      c.executionCtx.waitUntil(c.env.DB.prepare(
+        "INSERT INTO inbox (sender_id, receiver_id, status, message) VALUES (?, ?, 'UNREAD', ?)",
+      ).bind(user.id, parentMemo.creator_id, message).run());
+    }
   }
 
   await invalidateMemoDerivedCaches(c.env.CACHE, [user.username]);
-  const enrichedMemo = await enrichMemo(c.env.DB, memo, user.username, user);
+  const enrichedMemo = await enrichMemo(c.env.DB, memo, user.username, user, legacy);
   enqueueMemoWebhook(c, "memo.created", memo.creator_id, enrichedMemo, user);
-  return c.json(enrichedMemo, 201);
-});
+  return c.json(enrichedMemo, legacy ? 201 : 200);
+}
+
+memoRoutes.post("/", authRequired, (c) => createMemo(c));
 
 // List memos
 memoRoutes.get("/", authOptional, async (c) => {
   const user = c.get("user");
-  const pageSize = Math.min(Number(c.req.query("pageSize")) || 50, 1000);
-  const pageToken = c.req.query("pageToken");
+  const legacy = c.req.path.startsWith("/api/v1/");
+  if (!user && !(await memoDB.allowsAnonymousMemoAccess(c.env.DB))) return c.json({ error: "Authentication required" }, 401);
+  const pageSize = Math.min(Number(c.req.query("pageSize") ?? c.req.query("page_size")) || 50, 1000);
+  const pageToken = c.req.query("pageToken") ?? c.req.query("page_token");
   const filter = c.req.query("filter") || "";
-  const orderBy = c.req.query("orderBy") || "";
+  const orderBy = c.req.query("orderBy") || c.req.query("order_by") || (legacy ? "" : "create_time desc");
   const state = c.req.query("state") || "NORMAL";
+  if (!Number.isInteger(pageSize) || pageSize < 1) return c.json({ error: "Invalid page size" }, 400);
+  if (state === "ARCHIVED" && !user) return c.json({ memos: [], nextPageToken: "", ...(legacy ? { totalSize: 0 } : {}) });
+  if (!legacy && orderBy.split(",").some((part) => !/^(pinned|create_time|update_time|name)(?:\s+(?:asc|desc))?$/i.test(part.trim()))) {
+    return c.json({ error: "Invalid order by" }, 400);
+  }
 
   let offset = 0;
   if (pageToken) {
     try {
       offset = Number(atob(pageToken));
-    } catch { /* invalid token, start from 0 */ }
+    } catch { return c.json({ error: "Invalid page token" }, 400); }
+    if (!Number.isSafeInteger(offset) || offset < 0) return c.json({ error: "Invalid page token" }, 400);
   }
 
   const opts: memoDB.ListMemosOpts = {
@@ -664,12 +745,13 @@ memoRoutes.get("/", authOptional, async (c) => {
     offset,
     orderBy,
     rowStatus: state === "ARCHIVED" ? "ARCHIVED" : "NORMAL",
-    excludeComments: true,
+    excludeComments: legacy && !/\bparent\b/.test(filter),
+    ...(state === "ARCHIVED" ? { creatorId: user?.id } : {}),
   };
 
   if (filter) {
     try {
-      const compiledFilter = await buildMemoFilterWhere(c.env.DB, filter);
+      const compiledFilter = await buildMemoFilterWhere(c.env.DB, filter, undefined, user);
       opts.filterWhere = compiledFilter.sql;
       opts.filterParams = compiledFilter.params;
     } catch (error) {
@@ -697,9 +779,9 @@ memoRoutes.get("/", authOptional, async (c) => {
   const usernameMap = await resolveCreatorUsernames(c.env.DB, memos);
 
   return c.json({
-    memos: await enrichMemos(c.env.DB, memos, usernameMap, user),
+    memos: await enrichMemos(c.env.DB, memos, usernameMap, user, legacy),
     nextPageToken,
-    totalSize: total,
+    ...(legacy ? { totalSize: total } : {}),
   });
 });
 
@@ -708,38 +790,38 @@ memoRoutes.get("/:id", authOptional, async (c) => {
   const id = c.req.param("id");
   const user = c.get("user");
 
-  let memo: memoDB.MemoRow | null;
-  if (/^\d+$/.test(id)) {
-    memo = await memoDB.getMemoById(c.env.DB, Number(id));
-  } else {
-    memo = await memoDB.getMemoByUid(c.env.DB, id);
-  }
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
 
   if (!memo) {
     return c.json({ error: "Memo not found" }, 404);
   }
 
-  const deniedStatus = getMemoReadDeniedStatus(memo, user);
+  const deniedStatus = await memoDB.getMemoReadDeniedStatus(c.env.DB, memo, user);
   if (deniedStatus) {
     return c.json({ error: getMemoReadErrorMessage(deniedStatus) }, deniedStatus);
   }
 
   const creatorUser = await c.env.DB.prepare("SELECT username FROM user WHERE id = ?").bind(memo.creator_id).first<{ username: string }>();
-  return c.json(await enrichMemo(c.env.DB, memo, creatorUser?.username, user));
+  return c.json(await enrichMemo(c.env.DB, memo, creatorUser?.username, user, c.req.path.startsWith("/api/v1/")));
 });
 
 // Update memo
 memoRoutes.patch("/:id", authRequired, async (c) => {
   const id = c.req.param("id");
   const user = c.get("user");
-  const body = await c.req.json();
+  const request = await c.req.json();
+  const fields = request.memo ?? request;
+  const mask = c.req.query("updateMask") || c.req.query("update_mask") || request.updateMask
+    || (!c.req.path.startsWith("/api/v1/") ? Object.keys(fields).filter((key) => key !== "name").join(",") : "");
+  if (!mask && !c.req.path.startsWith("/api/v1/")) return c.json({ error: "Update mask is required" }, 400);
+  const maskFields = typeof mask === "string" ? mask.split(",").map((key) => key.trim().replace(/_([a-z])/g, (_, char) => char.toUpperCase())) : [];
+  const body = maskFields.length ? Object.fromEntries(maskFields.map((key) => [key, fields[key] ?? ({
+    content: "", pinned: false, location: null, state: "NORMAL", space: null, attachments: [], relations: [],
+  } as Record<string, unknown>)[key]])) : fields;
+  const validFields = new Set(["content", "visibility", "pinned", "state", "rowStatus", "space", "location", "createTime", "updateTime", "attachments", "relations"]);
+  if (maskFields.some((key) => !validFields.has(key))) return c.json({ error: "Invalid update mask" }, 400);
 
-  let memo: memoDB.MemoRow | null;
-  if (/^\d+$/.test(id)) {
-    memo = await memoDB.getMemoById(c.env.DB, Number(id));
-  } else {
-    memo = await memoDB.getMemoByUid(c.env.DB, id);
-  }
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
 
   if (!memo) {
     return c.json({ error: "Memo not found" }, 404);
@@ -749,8 +831,43 @@ memoRoutes.patch("/:id", authRequired, async (c) => {
   }
 
   const updateData: Parameters<typeof memoDB.updateMemo>[2] = {};
+  const replacesSpace = maskFields.includes("space") || body.space !== undefined;
+  let spaceId = memo.space_id;
+  if (replacesSpace) {
+    if (body.space && !/^spaces\/[^/]+$/.test(body.space)) return c.json({ error: "Invalid space name" }, 400);
+    const space = body.space ? await resolveMemoSpace(c.env.DB, body.space, user) : null;
+    if (body.space && !space) return c.json({ error: "Space not found" }, 404);
+    spaceId = space?.id ?? null;
+    updateData.space_id = spaceId;
+  }
+  const movingSpace = replacesSpace && spaceId !== memo.space_id;
+  const lifecycleOnly = movingSpace && (maskFields.length ? maskFields : Object.keys(fields)).every((key) => key === "space" || key === "visibility");
+  if (!lifecycleOnly && !(await canWriteMemoPlacement(c.env.DB, memo, user))) return c.json({ error: "Permission denied" }, 403);
+  const updatesVisibility = body.visibility !== undefined || maskFields.includes("visibility");
+  if (updatesVisibility && !visibilities.has(body.visibility)) return c.json({ error: "Invalid visibility" }, 400);
+  const visibility = updatesVisibility ? body.visibility : memo.visibility;
+  if (visibility === "SPACE" && !spaceId) return c.json({ error: "SPACE visibility requires a space" }, 400);
+  if (memo.visibility === "SPACE" && movingSpace && !updatesVisibility) return c.json({ error: "Moving a SPACE memo requires an explicit visibility update" }, 400);
+  if (visibility === "SPACE" && memo.visibility !== "SPACE") {
+    const activeShare = await c.env.DB.prepare("SELECT 1 FROM memo_share WHERE memo_id = ? AND (expires_ts IS NULL OR expires_ts > unixepoch())").bind(memo.id).first();
+    if (activeShare) return c.json({ error: "Revoke active shares before using SPACE visibility" }, 409);
+  }
+  if (updatesVisibility) updateData.visibility = visibility;
+  const relations = body.relations === undefined ? undefined : await resolveMemoRelations(c.env.DB, user, body.relations);
+  if (relations === null) return c.json({ error: "Invalid or inaccessible memo relation" }, 400);
+  const attachmentIds = body.attachments === undefined ? undefined : await resolveAttachmentIds(c.env.DB, user, body.attachments, memo);
+  if (attachmentIds && !Array.isArray(attachmentIds)) return c.json({ error: attachmentIds.error }, attachmentIds.status);
+  if (attachmentIds && !(await checkMemoAttachmentRemoval(c.env.DB, memo, user, attachmentIds))) {
+    return c.json({ error: "Cannot remove another user's attachment" }, 403);
+  }
 
   if (body.content !== undefined) {
+    if (typeof body.content !== "string") return c.json({ error: "Content must be a string" }, 400);
+    const owner = memo.creator_id === user.id ? user : await findUserById(c.env.DB, memo.creator_id);
+    if (owner) {
+      const quota = await checkMemoQuota(c.env.DB, owner, getUtf8ByteLength(body.content), false);
+      if (quota) return c.json(quota, 429);
+    }
     const contentLengthLimit = await getMemoContentLengthLimit(c.env.DB);
     if (contentLengthLimit > 0 && getUtf8ByteLength(body.content) > contentLengthLimit) {
       return c.json(
@@ -773,20 +890,32 @@ memoRoutes.patch("/:id", authRequired, async (c) => {
       ...(body.location ? { location: body.location } : { location: null }),
     });
   }
-  if (body.visibility !== undefined) updateData.visibility = body.visibility;
   if (body.pinned !== undefined) updateData.pinned = body.pinned ? 1 : 0;
-  if (body.rowStatus !== undefined) updateData.row_status = body.rowStatus;
-  if (body.createTime) updateData.created_ts = Math.floor(new Date(body.createTime).getTime() / 1000);
-  if (body.updateTime) updateData.updated_ts = Math.floor(new Date(body.updateTime).getTime() / 1000);
+  if (body.state !== undefined || body.rowStatus !== undefined) {
+    const state = body.state ?? body.rowStatus;
+    if (state !== "NORMAL" && state !== "ARCHIVED" && state !== "STATE_UNSPECIFIED") return c.json({ error: "Invalid memo state" }, 400);
+    updateData.row_status = state === "ARCHIVED" ? state : "NORMAL";
+  }
+  if (body.createTime || maskFields.includes("createTime")) {
+    if (!body.createTime || !Number.isFinite(Date.parse(body.createTime))) return c.json({ error: "Invalid creation time" }, 400);
+    updateData.created_ts = Math.floor(Date.parse(body.createTime) / 1000);
+  }
+  if (body.updateTime || maskFields.includes("updateTime")) {
+    const timestamp = body.updateTime ? Date.parse(body.updateTime) : Date.now();
+    if (!Number.isFinite(timestamp)) return c.json({ error: "Invalid update time" }, 400);
+    updateData.updated_ts = Math.floor(timestamp / 1000);
+  }
 
   const updated = await memoDB.updateMemo(c.env.DB, memo.id, updateData);
   if (!updated) {
     return c.json({ error: "Update failed" }, 500);
   }
+  if (attachmentIds !== undefined) await setMemoAttachments(c.env.DB, memo.id, user, attachmentIds);
+  if (relations !== undefined) await relationDB.setRelations(c.env.DB, memo.id, relations);
 
   const creatorName = updated.creator_id === user.id ? user.username : (await c.env.DB.prepare("SELECT username FROM user WHERE id = ?").bind(updated.creator_id).first<{ username: string }>())?.username;
   await invalidateMemoDerivedCaches(c.env.CACHE, [creatorName]);
-  const enrichedMemo = await enrichMemo(c.env.DB, updated, creatorName, user);
+  const enrichedMemo = await enrichMemo(c.env.DB, updated, creatorName, user, c.req.path.startsWith("/api/v1/"));
   enqueueMemoWebhook(c, "memo.updated", updated.creator_id, enrichedMemo, user);
   return c.json(enrichedMemo);
 });
@@ -796,12 +925,7 @@ memoRoutes.delete("/:id", authRequired, async (c) => {
   const id = c.req.param("id");
   const user = c.get("user");
 
-  let memo: memoDB.MemoRow | null;
-  if (/^\d+$/.test(id)) {
-    memo = await memoDB.getMemoById(c.env.DB, Number(id));
-  } else {
-    memo = await memoDB.getMemoByUid(c.env.DB, id);
-  }
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
 
   if (!memo) {
     return c.json({ error: "Memo not found" }, 404);
@@ -811,10 +935,12 @@ memoRoutes.delete("/:id", authRequired, async (c) => {
   }
 
   const creatorName = memo.creator_id === user.id ? user.username : (await c.env.DB.prepare("SELECT username FROM user WHERE id = ?").bind(memo.creator_id).first<{ username: string }>())?.username;
-  const deletedMemo = await enrichMemo(c.env.DB, memo, creatorName, user);
-  await memoDB.deleteMemo(c.env.DB, memo.id);
+  const denied = await memoDB.getMemoReadDeniedStatus(c.env.DB, memo, user);
+  const deletedMemo = denied ? null : await enrichMemo(c.env.DB, memo, creatorName, user, c.req.path.startsWith("/api/v1/"));
+  const attachmentKeys = await memoDB.deleteMemo(c.env.DB, memo.id);
+  if (attachmentKeys.length) c.executionCtx.waitUntil(deleteBucketKeys(c.env.BUCKET, attachmentKeys));
   await invalidateMemoDerivedCaches(c.env.CACHE, [creatorName]);
-  enqueueMemoWebhook(c, "memo.deleted", memo.creator_id, deletedMemo, user);
+  if (deletedMemo) enqueueMemoWebhook(c, "memo.deleted", memo.creator_id, deletedMemo, user);
   return c.json({});
 });
 
@@ -822,130 +948,55 @@ memoRoutes.delete("/:id", authRequired, async (c) => {
 memoRoutes.get("/:id/relations", authOptional, async (c) => {
   const id = c.req.param("id");
   const user = c.get("user");
-  const memo = /^\d+$/.test(id)
-    ? await memoDB.getMemoById(c.env.DB, Number(id))
-    : await memoDB.getMemoByUid(c.env.DB, id);
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
   if (!memo) return c.json({ error: "Memo not found" }, 404);
-  const deniedStatus = getMemoReadDeniedStatus(memo, user);
+  const deniedStatus = await memoDB.getMemoReadDeniedStatus(c.env.DB, memo, user);
   if (deniedStatus) {
     return c.json({ error: getMemoReadErrorMessage(deniedStatus) }, deniedStatus);
   }
 
-  const relations = await relationDB.listRelations(c.env.DB, memo.id);
-  const otherMemoIds = relations.map((relation) => relation.memo_id === memo.id ? relation.related_memo_id : relation.memo_id);
-  const otherMemoMap = await getMemoSnippetMapByIds(c.env.DB, otherMemoIds);
-  const visibleRelations: relationDB.RelationRow[] = [];
-  for (const relation of relations) {
-    const otherMemoId = relation.memo_id === memo.id ? relation.related_memo_id : relation.memo_id;
-    const otherMemo = otherMemoMap.get(otherMemoId);
-    if (!otherMemo || !getMemoReadDeniedStatus(otherMemo, user)) {
-      visibleRelations.push(relation);
-    }
-  }
-  return c.json({ relations: visibleRelations });
+  return c.json({ relations: await getMemoRelations(c.env.DB, memo.id, user) });
 });
 
 memoRoutes.patch("/:id/relations", authRequired, async (c) => {
   const id = c.req.param("id");
   const user = c.get("user");
-  const memo = /^\d+$/.test(id)
-    ? await memoDB.getMemoById(c.env.DB, Number(id))
-    : await memoDB.getMemoByUid(c.env.DB, id);
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
   if (!memo) return c.json({ error: "Memo not found" }, 404);
   if (memo.creator_id !== user.id && user.role !== "ADMIN") {
     return c.json({ error: "Permission denied" }, 403);
   }
 
-  const body = await c.req.json<{ relations: { relatedMemoId: number; type: string }[] }>();
-  await relationDB.setRelations(c.env.DB, memo.id, body.relations || []);
-  const relations = await relationDB.listRelations(c.env.DB, memo.id);
-  return c.json({ relations });
+  if (!(await canWriteMemoPlacement(c.env.DB, memo, user))) return c.json({ error: "Permission denied" }, 403);
+  const body = await c.req.json<{ relations?: MemoRelationInput[] }>();
+  const relations = await resolveMemoRelations(c.env.DB, user, body.relations ?? []);
+  if (!relations) return c.json({ error: "Invalid or inaccessible memo relation" }, 400);
+  await relationDB.setRelations(c.env.DB, memo.id, relations);
+  if (c.req.path.startsWith("/api/v1/")) return c.json({ relations: await getMemoRelations(c.env.DB, memo.id, user) });
+  return c.json({});
 });
 
 // --- Memo Comments ---
-memoRoutes.post("/:id/comments", authRequired, async (c) => {
-  const id = c.req.param("id");
-  const user = c.get("user");
-  const parentMemo = /^\d+$/.test(id)
-    ? await memoDB.getMemoById(c.env.DB, Number(id))
-    : await memoDB.getMemoByUid(c.env.DB, id);
-  if (!parentMemo) return c.json({ error: "Memo not found" }, 404);
-  const deniedStatus = getMemoReadDeniedStatus(parentMemo, user);
-  if (deniedStatus) {
-    return c.json({ error: getMemoReadErrorMessage(deniedStatus) }, deniedStatus);
-  }
-
-  const body = await c.req.json();
-  const uid = generateUid();
-  const payload = {
-    ...parseMemoPayload(body.content || ""),
-    ...(body.location ? { location: body.location } : {}),
-  };
-
-  const comment = await memoDB.createMemo(c.env.DB, {
-    uid,
-    creatorId: user.id,
-    content: body.content || "",
-    visibility: body.visibility || parentMemo.visibility,
-    payload: JSON.stringify({
-      ...payload,
-      parent: `memos/${parentMemo.uid}`,
-    }),
-  });
-
-  if (Array.isArray(body.attachments) && body.attachments.length > 0) {
-    await setMemoAttachments(c.env.DB, comment.id, user, body.attachments);
-  }
-
-  await relationDB.createRelation(c.env.DB, {
-    memoId: parentMemo.id,
-    relatedMemoId: comment.id,
-    type: "COMMENT",
-  });
-
-  if (parentMemo.creator_id !== user.id) {
-    const message = JSON.stringify({
-      type: "MEMO_COMMENT",
-      memo: `memos/${comment.uid}`,
-      relatedMemo: `memos/${parentMemo.uid}`,
-      memoSnippet: comment.content.slice(0, 150),
-      relatedMemoSnippet: parentMemo.content.slice(0, 150),
-    });
-    await c.env.DB.prepare(
-      "INSERT INTO inbox (sender_id, receiver_id, status, message) VALUES (?, ?, ?, ?)"
-    ).bind(user.id, parentMemo.creator_id, "UNREAD", message).run();
-  }
-
-  await invalidateMemoDerivedCaches(c.env.CACHE, [user.username]);
-  const enrichedComment = await enrichMemo(c.env.DB, comment, user.username, user);
-  enqueueMemoWebhook(c, "memo.created", comment.creator_id, enrichedComment, user);
-  return c.json(enrichedComment, 201);
-});
+memoRoutes.post("/:id/comments", authRequired, (c) => createMemo(c, c.req.param("id")));
 
 memoRoutes.get("/:id/comments", authOptional, async (c) => {
   const id = c.req.param("id");
   const user = c.get("user");
-  const memo = /^\d+$/.test(id)
-    ? await memoDB.getMemoById(c.env.DB, Number(id))
-    : await memoDB.getMemoByUid(c.env.DB, id);
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
   if (!memo) return c.json({ error: "Memo not found" }, 404);
-  const deniedStatus = getMemoReadDeniedStatus(memo, user);
+  const deniedStatus = await memoDB.getMemoReadDeniedStatus(c.env.DB, memo, user);
   if (deniedStatus) {
     return c.json({ error: getMemoReadErrorMessage(deniedStatus) }, deniedStatus);
   }
 
-  const relations = await relationDB.listRelations(c.env.DB, memo.id);
-  const commentRelations = relations.filter((r) => r.type === "COMMENT");
-  const commentMap = await getMemoRowMapByIds(c.env.DB, commentRelations.map((rel) => rel.related_memo_id));
-  const comments: memoDB.MemoRow[] = [];
-  for (const rel of commentRelations) {
-    const comment = commentMap.get(rel.related_memo_id);
-    if (comment && !getMemoReadDeniedStatus(comment, user)) comments.push(comment);
-  }
+  const access = memoDB.readableMemoCondition(user);
+  const { results: comments } = await c.env.DB.prepare(
+    "SELECT * FROM memo WHERE json_extract(payload, '$.parent') = ? AND row_status = 'NORMAL' AND " + access.sql + " ORDER BY created_ts DESC",
+  ).bind(`memos/${memo.uid}`, ...access.params).all<memoDB.MemoRow>();
 
   const usernameMap = await resolveCreatorUsernames(c.env.DB, comments);
   return c.json({
-    memos: await enrichMemos(c.env.DB, comments, usernameMap, user),
+    memos: await enrichMemos(c.env.DB, comments, usernameMap, user, c.req.path.startsWith("/api/v1/")),
     nextPageToken: "",
     totalSize: comments.length,
   });
@@ -955,45 +1006,49 @@ memoRoutes.get("/:id/comments", authOptional, async (c) => {
 memoRoutes.get("/:id/reactions", authOptional, async (c) => {
   const id = c.req.param("id");
   const user = c.get("user");
-  const memo = /^\d+$/.test(id)
-    ? await memoDB.getMemoById(c.env.DB, Number(id))
-    : await memoDB.getMemoByUid(c.env.DB, id);
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
   if (!memo) return c.json({ error: "Memo not found" }, 404);
-  const deniedStatus = getMemoReadDeniedStatus(memo, user);
+  const deniedStatus = await memoDB.getMemoReadDeniedStatus(c.env.DB, memo, user);
   if (deniedStatus) {
     return c.json({ error: getMemoReadErrorMessage(deniedStatus) }, deniedStatus);
   }
 
-  const reactions = await getMemoReactions(c.env.DB, memo.uid);
+  const reactions = await getMemoReactions(c.env.DB, memo.uid, c.req.path.startsWith("/api/v1/"));
   return c.json({ reactions });
 });
 
 memoRoutes.post("/:id/reactions", authRequired, async (c) => {
   const id = c.req.param("id");
   const user = c.get("user");
-  const memo = /^\d+$/.test(id)
-    ? await memoDB.getMemoById(c.env.DB, Number(id))
-    : await memoDB.getMemoByUid(c.env.DB, id);
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
   if (!memo) return c.json({ error: "Memo not found" }, 404);
-  const deniedStatus = getMemoReadDeniedStatus(memo, user);
+  const deniedStatus = await memoDB.getMemoReadDeniedStatus(c.env.DB, memo, user);
   if (deniedStatus) {
     return c.json({ error: getMemoReadErrorMessage(deniedStatus) }, deniedStatus);
   }
 
-  const body = await c.req.json<{ reactionType: string }>();
+  const body = await c.req.json<{ reactionType?: string; reaction?: { reactionType?: string } }>();
+  const reactionType = body.reaction?.reactionType ?? body.reactionType;
+  if (!reactionType?.trim()) return c.json({ error: "Reaction type is required" }, 400);
   const reaction = await reactionDB.upsertReaction(c.env.DB, {
     creatorId: user.id,
     contentId: memo.uid,
-    reactionType: body.reactionType,
+    reactionType,
   });
-  return c.json(formatReaction(reaction, user.username));
+  return c.json(formatReaction(reaction, user.username, c.req.path.startsWith("/api/v1/")));
 });
 
 memoRoutes.delete("/:id/reactions/:reactionId", authRequired, async (c) => {
   const reactionId = Number(c.req.param("reactionId"));
   const user = c.get("user");
 
-  await reactionDB.deleteReaction(c.env.DB, reactionId, user.id);
+  const memo = await memoDB.getMemoByToken(c.env.DB, c.req.param("id"));
+  if (!memo) return c.json({ error: "Memo not found" }, 404);
+  const result = await c.env.DB.prepare("SELECT creator_id FROM reaction WHERE id = ? AND content_id = ?")
+    .bind(reactionId, memo.uid).first<{ creator_id: number }>();
+  if (!result) return c.json({ error: "Reaction not found" }, 404);
+  if (result.creator_id !== user.id && user.role !== "ADMIN") return c.json({ error: "Permission denied" }, 403);
+  await reactionDB.deleteReaction(c.env.DB, reactionId, result.creator_id);
   return c.json({});
 });
 
@@ -1001,45 +1056,48 @@ memoRoutes.delete("/:id/reactions/:reactionId", authRequired, async (c) => {
 memoRoutes.get("/:id/shares", authRequired, async (c) => {
   const id = c.req.param("id");
   const user = c.get("user");
-  const memo = /^\d+$/.test(id)
-    ? await memoDB.getMemoById(c.env.DB, Number(id))
-    : await memoDB.getMemoByUid(c.env.DB, id);
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
   if (!memo) return c.json({ error: "Memo not found" }, 404);
   if (memo.creator_id !== user.id && user.role !== "ADMIN") {
     return c.json({ error: "Permission denied" }, 403);
   }
 
   const shares = await shareDB.listShares(c.env.DB, memo.id);
-  return c.json({ shares: shares.map((s) => formatShare(s, memo.uid)) });
+  const legacy = c.req.path.startsWith("/api/v1/");
+  const memoShares = shares.map((s) => formatShare(s, memo.uid, legacy));
+  return c.json(legacy ? { shares: memoShares } : { memoShares });
 });
 
 memoRoutes.post("/:id/shares", authRequired, async (c) => {
   const id = c.req.param("id");
   const user = c.get("user");
-  const memo = /^\d+$/.test(id)
-    ? await memoDB.getMemoById(c.env.DB, Number(id))
-    : await memoDB.getMemoByUid(c.env.DB, id);
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
   if (!memo) return c.json({ error: "Memo not found" }, 404);
   if (memo.creator_id !== user.id && user.role !== "ADMIN") {
     return c.json({ error: "Permission denied" }, 403);
   }
 
-  const body = await c.req.json<{ expiresTs?: number }>();
+  if (memo.row_status === "ARCHIVED" || memo.visibility === "SPACE") return c.json({ error: "Memo cannot be shared" }, 409);
+  if (!(await canWriteMemoPlacement(c.env.DB, memo, user))) return c.json({ error: "Permission denied" }, 403);
+  const body = await c.req.json<{ expiresTs?: number; expireTime?: string; memoShare?: { expireTime?: string } }>();
+  const expireTime = body.memoShare?.expireTime ?? body.expireTime;
+  const expiresTs = expireTime ? Math.floor(Date.parse(expireTime) / 1000) : body.expiresTs;
+  if (expiresTs !== undefined && (!Number.isFinite(expiresTs) || expiresTs <= Date.now() / 1000)) {
+    return c.json({ error: "Expiration time must be in the future" }, 400);
+  }
   const share = await shareDB.createShare(c.env.DB, {
     memoId: memo.id,
     creatorId: user.id,
-    expiresTs: body.expiresTs,
+    expiresTs,
   });
-  return c.json(formatShare(share, memo.uid));
+  return c.json(formatShare(share, memo.uid, c.req.path.startsWith("/api/v1/")));
 });
 
 memoRoutes.delete("/:id/shares/:shareId", authRequired, async (c) => {
   const id = c.req.param("id");
   const shareId = c.req.param("shareId");
   const user = c.get("user");
-  const memo = /^\d+$/.test(id)
-    ? await memoDB.getMemoById(c.env.DB, Number(id))
-    : await memoDB.getMemoByUid(c.env.DB, id);
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
   if (!memo) return c.json({ error: "Memo not found" }, 404);
   if (memo.creator_id !== user.id && user.role !== "ADMIN") {
     return c.json({ error: "Permission denied" }, 403);
@@ -1053,32 +1111,34 @@ memoRoutes.delete("/:id/shares/:shareId", authRequired, async (c) => {
 memoRoutes.get("/:id/attachments", authOptional, async (c) => {
   const id = c.req.param("id");
   const user = c.get("user");
-  const memo = /^\d+$/.test(id)
-    ? await memoDB.getMemoById(c.env.DB, Number(id))
-    : await memoDB.getMemoByUid(c.env.DB, id);
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
   if (!memo) return c.json({ error: "Memo not found" }, 404);
-  const deniedStatus = getMemoReadDeniedStatus(memo, user);
+  const deniedStatus = await memoDB.getMemoReadDeniedStatus(c.env.DB, memo, user);
   if (deniedStatus) {
     return c.json({ error: getMemoReadErrorMessage(deniedStatus) }, deniedStatus);
   }
 
-  const attachments = await getMemoAttachments(c.env.DB, memo.id, memo.uid);
+  const attachments = await getMemoAttachments(c.env.DB, memo.id, memo.uid, c.req.path.startsWith("/api/v1/"));
   return c.json({ attachments });
 });
 
 memoRoutes.patch("/:id/attachments", authRequired, async (c) => {
   const id = c.req.param("id");
   const user = c.get("user");
-  const memo = /^\d+$/.test(id)
-    ? await memoDB.getMemoById(c.env.DB, Number(id))
-    : await memoDB.getMemoByUid(c.env.DB, id);
+  const memo = await memoDB.getMemoByToken(c.env.DB, id);
   if (!memo) return c.json({ error: "Memo not found" }, 404);
   if (memo.creator_id !== user.id && user.role !== "ADMIN") {
     return c.json({ error: "Permission denied" }, 403);
   }
 
   const body = await c.req.json<{ attachmentIds?: Array<number | string>; attachments?: unknown[] }>();
-  await setMemoAttachments(c.env.DB, memo.id, user, body.attachments || body.attachmentIds || []);
+  if (!(await canWriteMemoPlacement(c.env.DB, memo, user))) return c.json({ error: "Permission denied" }, 403);
+  const attachmentIds = await resolveAttachmentIds(c.env.DB, user, body.attachments || body.attachmentIds || [], memo);
+  if (!Array.isArray(attachmentIds)) return c.json({ error: attachmentIds.error }, attachmentIds.status);
+  if (!(await checkMemoAttachmentRemoval(c.env.DB, memo, user, attachmentIds))) {
+    return c.json({ error: "Cannot remove another user's attachment" }, 403);
+  }
+  await setMemoAttachments(c.env.DB, memo.id, user, attachmentIds);
 
   return c.json({});
 });
@@ -1093,29 +1153,32 @@ memoRoutes.get("/shares/:token", async (c) => {
   }
 
   if (share.expires_ts && share.expires_ts < Math.floor(Date.now() / 1000)) {
-    return c.json({ error: "Share expired" }, 410);
+    return c.json({ error: "Share not found" }, 404);
   }
 
   const memo = await memoDB.getMemoById(c.env.DB, share.memo_id);
-  if (!memo) {
+  if (!memo || memo.visibility === "SPACE" || memo.row_status === "ARCHIVED") {
     return c.json({ error: "Memo not found" }, 404);
   }
 
   const creatorUser = await c.env.DB.prepare("SELECT username FROM user WHERE id = ?").bind(memo.creator_id).first<{ username: string }>();
-  return c.json(await enrichMemo(c.env.DB, memo, creatorUser?.username));
+  return c.json(await enrichMemo(c.env.DB, memo, creatorUser?.username, undefined, c.req.path.startsWith("/api/v1/")));
 });
 
 // --- Link metadata ---
-memoRoutes.get("/-/linkMetadata", async (c) => {
+memoRoutes.get("/-/linkMetadata", authOptional, async (c) => {
+  if (!c.get("user") && !(await memoDB.allowsAnonymousMemoAccess(c.env.DB))) return c.json({ error: "Authentication required" }, 401);
   const url = normalizeLinkMetadataUrl(c.req.query("url"));
   if (!url) return c.json({ error: "URL required" }, 400);
 
-  return c.json(await getLinkMetadata(c.env, url));
+  return c.json(await getLinkMetadata(c.env, url, true));
 });
 
-memoRoutes.post("/-/linkMetadata\\:batchGet", async (c) => {
+memoRoutes.post("/-/linkMetadata:batchGet", authOptional, async (c) => {
+  if (!c.get("user") && !(await memoDB.allowsAnonymousMemoAccess(c.env.DB))) return c.json({ error: "Authentication required" }, 401);
   const body = await c.req.json<{ urls: string[] }>();
-  const urls = (body.urls || []).slice(0, MAX_LINK_METADATA_BATCH_SIZE);
+  const urls = body.urls || [];
+  if (urls.length > MAX_LINK_METADATA_BATCH_SIZE) return c.json({ error: "At most 10 URLs are allowed" }, 400);
 
   const linkMetadata = await Promise.all(
     urls.map((url) => {

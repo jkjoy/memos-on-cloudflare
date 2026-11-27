@@ -3,11 +3,17 @@ import { ROUTES } from "@/router/routes";
 /** Query parameter used to preserve the intended destination across the auth flow. */
 export const AUTH_REDIRECT_PARAM = "redirect";
 
+/** Set to false to show manual SSO controls instead of automatically redirecting. */
+export const AUTH_AUTO_SIGN_IN_PARAM = "auto_sign_in";
+
 /** Query parameter used to surface why the user was sent to the auth page. */
 export const AUTH_REASON_PARAM = "reason";
 
 /** Reason code signalling that the user hit a memo that requires authentication. */
 export const AUTH_REASON_PROTECTED_MEMO = "protected-memo";
+
+/** Reason code for a visitor sent from the sign-up page while registration is closed. */
+export const AUTH_REASON_SIGNUPS_CLOSED = "signups-closed";
 
 /**
  * Validates a post-authentication redirect target.
@@ -39,7 +45,7 @@ export function getSafeRedirectPath(path: string | null | undefined): string | u
  * Builds a URL pointing at the auth entry page, optionally embedding a validated
  * `redirect` target and a machine-readable `reason` code.
  */
-export function buildAuthRoute(options?: { redirect?: string | null; reason?: string | null }): string {
+export function buildAuthRoute(options?: { redirect?: string | null; reason?: string | null; autoSignIn?: boolean }): string {
   const searchParams = new URLSearchParams();
   const redirectPath = getSafeRedirectPath(options?.redirect);
 
@@ -51,15 +57,20 @@ export function buildAuthRoute(options?: { redirect?: string | null; reason?: st
     searchParams.set(AUTH_REASON_PARAM, options.reason);
   }
 
+  if (options?.autoSignIn === false) {
+    searchParams.set(AUTH_AUTO_SIGN_IN_PARAM, "false");
+  }
+
   const search = searchParams.toString();
   return search ? `${ROUTES.AUTH}?${search}` : ROUTES.AUTH;
 }
 
 const PUBLIC_ROUTE_PREFIXES = [
   ROUTES.AUTH, // Authentication pages
+  ROUTES.ABOUT, // About page
   ROUTES.EXPLORE, // Explore page
   `${ROUTES.SHARED_MEMO}/`, // Shared memo pages (share-link viewer)
-  "/u/", // User profile pages (dynamic)
+  "/u/", // Legacy author links redirect to Home with a creator filter
   "/memos/", // Individual memo detail pages (dynamic)
 ] as const;
 
@@ -69,4 +80,29 @@ const PUBLIC_ROUTE_PREFIXES = [
  */
 export function isPublicRoute(path: string): boolean {
   return PUBLIC_ROUTE_PREFIXES.some((route) => path.startsWith(route));
+}
+
+/**
+ * Reports whether an anonymous visitor to a private instance should be redirected
+ * to the sign-in page for the given path.
+ *
+ * A private instance (no configured instance URL) hides everything from anonymous
+ * visitors except share-link pages, which stay accessible so public shares keep
+ * working. Authenticated visitors and open instances are never gated.
+ */
+export function shouldGatePrivateInstance(params: { isPrivateInstance: boolean; isAuthenticated: boolean; pathname: string }): boolean {
+  const { isPrivateInstance, isAuthenticated, pathname } = params;
+  if (!isPrivateInstance || isAuthenticated) {
+    return false;
+  }
+  return !pathname.startsWith(`${ROUTES.SHARED_MEMO}/`);
+}
+
+/**
+ * Appends the given search params to a path, so links between auth pages
+ * (sign-in <-> sign-up) preserve the redirect target and other params.
+ */
+export function appendSearchParams(path: string, searchParams: URLSearchParams): string {
+  const queryString = searchParams.toString();
+  return queryString ? `${path}?${queryString}` : path;
 }

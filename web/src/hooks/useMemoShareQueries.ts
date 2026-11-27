@@ -2,21 +2,22 @@ import { create } from "@bufbuild/protobuf";
 import { timestampFromDate } from "@bufbuild/protobuf/wkt";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { memoServiceClient } from "@/connect";
-import type { Attachment } from "@/types/proto/api/v1/attachment_service_pb";
-import type { MemoShare } from "@/types/proto/api/v1/memo_service_pb";
+import type { Attachment } from "@/types/proto/api/attachment_service_pb";
+import type { MemoShare } from "@/types/proto/api/memo_service_pb";
 import {
   CreateMemoShareRequestSchema,
   DeleteMemoShareRequestSchema,
-  GetMemoByShareRequestSchema,
+  GetSharedMemoRequestSchema,
   ListMemoSharesRequestSchema,
   MemoShareSchema,
-} from "@/types/proto/api/v1/memo_service_pb";
+} from "@/types/proto/api/memo_service_pb";
+import { getAttachmentUrl } from "@/utils/attachment";
 
 // Query keys factory for share-related cache management.
 export const memoShareKeys = {
   all: ["memo-shares"] as const,
   list: (memoName: string) => [...memoShareKeys.all, "list", memoName] as const,
-  byShare: (shareId: string) => [...memoShareKeys.all, "by-share", shareId] as const,
+  byShare: (shareToken: string) => [...memoShareKeys.all, "by-share", shareToken] as const,
 };
 
 /** Lists all active share links for a memo (creator-only). */
@@ -63,14 +64,14 @@ export function useDeleteMemoShare() {
 }
 
 /** Resolves a share token to its memo. Used by the public SharedMemo page. */
-export function useSharedMemo(shareId: string, options?: { enabled?: boolean }) {
+export function useSharedMemo(shareToken: string, options?: { enabled?: boolean }) {
   return useQuery({
-    queryKey: memoShareKeys.byShare(shareId),
+    queryKey: memoShareKeys.byShare(shareToken),
     queryFn: async () => {
-      const memo = await memoServiceClient.getMemoByShare(create(GetMemoByShareRequestSchema, { shareId }));
+      const memo = await memoServiceClient.getSharedMemo(create(GetSharedMemoRequestSchema, { shareToken }));
       return memo;
     },
-    enabled: options?.enabled ?? !!shareId,
+    enabled: options?.enabled ?? !!shareToken,
     retry: false, // Don't retry NOT_FOUND — the link is invalid or expired
   });
 }
@@ -96,6 +97,6 @@ export function getShareToken(share: MemoShare): string {
 export function withShareAttachmentLinks(attachments: Attachment[], token: string): Attachment[] {
   return attachments.map((a) => {
     if (a.externalLink) return a;
-    return { ...a, externalLink: `${window.location.origin}/file/${a.name}/${a.filename}?share_token=${encodeURIComponent(token)}` };
+    return { ...a, externalLink: `${getAttachmentUrl(a)}?share_token=${encodeURIComponent(token)}` };
   });
 }

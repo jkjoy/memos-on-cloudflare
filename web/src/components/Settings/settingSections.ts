@@ -1,45 +1,61 @@
 import {
+  ArrowLeftRightIcon,
+  AstroidIcon,
   BarChart3Icon,
   CogIcon,
+  DatabaseIcon,
+  FileCogIcon,
+  GaugeIcon,
   HeartHandshakeIcon,
   KeyIcon,
-  LibraryIcon,
+  KeyRoundIcon,
   type LucideIcon,
   MailIcon,
   Settings2Icon,
+  SquarePenIcon,
   TagsIcon,
   UserIcon,
   UsersIcon,
   WebhookIcon,
 } from "lucide-react";
 import { type ComponentType } from "react";
+import AccessTokenSection from "@/components/Settings/AccessTokenSection";
 import AISection from "@/components/Settings/AISection";
+import ConfigurationSection from "@/components/Settings/ConfigurationSection";
+import EditorSection from "@/components/Settings/EditorSection";
 import InstanceSection from "@/components/Settings/InstanceSection";
 import MemberSection from "@/components/Settings/MemberSection";
-import MemoRelatedSettings from "@/components/Settings/MemoRelatedSettings";
+import MemoExportSection from "@/components/Settings/MemoExportSection";
 import MyAccountSection from "@/components/Settings/MyAccountSection";
 import NotificationSection from "@/components/Settings/NotificationSection";
 import PreferencesSection from "@/components/Settings/PreferencesSection";
 import ResourceStatsSection from "@/components/Settings/ResourceStatsSection";
+import SpacesSection from "@/components/Settings/SpacesSection";
 import SSOSection from "@/components/Settings/SSOSection";
 import StorageSection from "@/components/Settings/StorageSection";
 import TagsSection from "@/components/Settings/TagsSection";
+import UsageLimitsSection from "@/components/Settings/UsageLimitsSection";
 import WebhookSection from "@/components/Settings/WebhookSection";
-import { InstanceSetting_Key } from "@/types/proto/api/v1/instance_service_pb";
+import { InstanceSetting_Key } from "@/types/proto/api/instance_service_pb";
 
 export type SettingSectionKey =
   | "my-account"
+  | "memo-export"
+  | "spaces"
+  | "access-token"
   | "preference"
+  | "editor"
   | "webhook"
   | "member"
   | "system"
-  | "memo"
+  | "storage"
+  | "usage-limits"
   | "notification"
   | "sso"
-  | "storage"
   | "tags"
   | "ai"
-  | "resource-stats";
+  | "resource-stats"
+  | "configuration";
 
 type SettingSectionScope = "basic" | "admin";
 
@@ -61,11 +77,32 @@ export const SETTINGS_SECTIONS: SettingSectionDefinition[] = [
     component: MyAccountSection,
   },
   {
+    key: "spaces",
+    scope: "basic",
+    labelKey: "setting.spaces.label",
+    icon: AstroidIcon,
+    component: SpacesSection,
+  },
+  {
+    key: "access-token",
+    scope: "basic",
+    labelKey: "setting.access-token.label",
+    icon: KeyRoundIcon,
+    component: AccessTokenSection,
+  },
+  {
     key: "preference",
     scope: "basic",
     labelKey: "setting.preference.label",
     icon: CogIcon,
     component: PreferencesSection,
+  },
+  {
+    key: "editor",
+    scope: "basic",
+    labelKey: "setting.editor.label",
+    icon: SquarePenIcon,
+    component: EditorSection,
   },
   {
     key: "webhook",
@@ -89,26 +126,33 @@ export const SETTINGS_SECTIONS: SettingSectionDefinition[] = [
     component: InstanceSection,
   },
   {
-    key: "memo",
-    scope: "admin",
-    labelKey: "setting.memo.label",
-    icon: LibraryIcon,
-    component: MemoRelatedSettings,
+    key: "tags",
+    scope: "basic",
+    labelKey: "setting.tags.label",
+    icon: TagsIcon,
+    component: TagsSection,
+  },
+  {
+    key: "memo-export",
+    scope: "basic",
+    labelKey: "setting.memo-export.label",
+    icon: ArrowLeftRightIcon,
+    component: MemoExportSection,
   },
   {
     key: "storage",
     scope: "admin",
     labelKey: "setting.storage.label",
-    icon: Settings2Icon,
+    icon: DatabaseIcon,
     component: StorageSection,
+    preloadSettingKeys: [InstanceSetting_Key.STORAGE],
   },
   {
-    key: "tags",
+    key: "usage-limits",
     scope: "admin",
-    labelKey: "setting.tags.label",
-    icon: TagsIcon,
-    component: TagsSection,
-    preloadSettingKeys: [InstanceSetting_Key.TAGS],
+    labelKey: "setting.usage-limits.label",
+    icon: GaugeIcon,
+    component: UsageLimitsSection,
   },
   {
     key: "notification",
@@ -139,6 +183,13 @@ export const SETTINGS_SECTIONS: SettingSectionDefinition[] = [
     labelKey: "setting.resource-stats.label",
     icon: BarChart3Icon,
     component: ResourceStatsSection,
+  },
+  {
+    key: "configuration",
+    scope: "admin",
+    labelKey: "setting.configuration.label",
+    icon: FileCogIcon,
+    component: ConfigurationSection,
   },
 ];
 

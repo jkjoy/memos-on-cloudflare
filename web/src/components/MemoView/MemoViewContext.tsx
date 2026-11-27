@@ -2,11 +2,11 @@ import { timestampDate } from "@bufbuild/protobuf/wkt";
 import { createContext, useContext } from "react";
 import { useLocation } from "react-router-dom";
 import { useView } from "@/contexts/ViewContext";
-import type { Memo } from "@/types/proto/api/v1/memo_service_pb";
-import { MemoRelation_Type } from "@/types/proto/api/v1/memo_service_pb";
-import type { User } from "@/types/proto/api/v1/user_service_pb";
+import type { Memo } from "@/types/proto/api/memo_service_pb";
+import type { User } from "@/types/proto/api/user_service_pb";
 import type { PreviewMediaItem } from "@/utils/media-item";
 import { RELATIVE_TIME_THRESHOLD_MS } from "./constants";
+import { isMemoDetailPath } from "./navigation";
 
 export interface MemoViewContextValue {
   memo: Memo;
@@ -18,7 +18,12 @@ export interface MemoViewContextValue {
   readonly: boolean;
   showBlurredContent: boolean;
   blurred: boolean;
+  /** Whether the card shows the memo's editing session in place of its body. */
+  isEditing: boolean;
   openEditor: () => void;
+  closeEditor: () => void;
+  /** The session reports focus mode so the card's layout can let it take the viewport. */
+  onEditorFocusModeChange: (isFocusMode: boolean) => void;
   toggleBlurVisibility: () => void;
   openPreview: (items: string | string[] | PreviewMediaItem[], index?: number) => void;
 }
@@ -33,16 +38,13 @@ export const useMemoViewContext = (): MemoViewContextValue => {
   return context;
 };
 
-export const computeCommentAmount = (memo: Memo): number =>
-  memo.relations.filter((r) => r.type === MemoRelation_Type.COMMENT && r.memo?.name === memo.name).length;
-
 export const useMemoViewDerived = () => {
   const { memo, isArchived, readonly } = useMemoViewContext();
   const { timeBasis } = useView();
   const location = useLocation();
 
-  const isInMemoDetailPage = location.pathname.startsWith(`/${memo.name}`) || location.pathname.startsWith("/memos/shares/");
-  const commentAmount = computeCommentAmount(memo);
+  const isInMemoDetailPage = isMemoDetailPath(location.pathname, memo.name);
+  const commentAmount = memo.commentCount;
 
   const createTime = memo.createTime ? timestampDate(memo.createTime) : undefined;
   const updateTime = memo.updateTime ? timestampDate(memo.updateTime) : undefined;

@@ -1,43 +1,55 @@
-import { lazy } from "react";
-import { createBrowserRouter, type RouteObject } from "react-router-dom";
+import { createBrowserRouter, Navigate, type RouteObject, useLocation } from "react-router-dom";
 import App from "@/App";
 import { ChunkLoadErrorFallback } from "@/components/ErrorBoundary";
+import { preloadMemoEditing } from "@/components/MemoEditor";
+import { useAuth } from "@/contexts/AuthContext";
+import useCurrentUser from "@/hooks/useCurrentUser";
 import MainLayout from "@/layouts/MainLayout";
 import RootLayout from "@/layouts/RootLayout";
-import { LandingRoute, RequireAuthRoute, RequireGuestRoute } from "./guards";
-import { ROUTES } from "./routes";
-
-// Wrap lazy imports to auto-reload on chunk load failure (e.g., after redeployment).
-function lazyWithReload<T extends React.ComponentType>(factory: () => Promise<{ default: T }>) {
-  return lazy(() =>
-    factory().catch((error) => {
-      const isChunkError =
-        error?.message?.includes("Failed to fetch dynamically imported module") ||
-        error?.message?.includes("Importing a module script failed");
-      const reloadKey = "chunk-reload";
-      if (isChunkError && !sessionStorage.getItem(reloadKey)) {
-        sessionStorage.setItem(reloadKey, "1");
-        window.location.reload();
-      }
-      throw error;
-    }),
-  );
-}
+import { lazyWithReload } from "@/utils/lazy";
+import { RequireAuthRoute, RequireFullInitializationRoute, RequireGuestRoute, RequireInstanceInitializationRoute } from "./guards";
+import { LegacyProfileRedirect } from "./LegacyProfileRedirect";
+import { CALENDAR_ROUTE_PATTERN, getCollectionCreator, ROUTES, SPACE_ROUTE_PATTERN, withCollectionCreator } from "./routes";
+import { SpaceRoute } from "./SpaceRoute";
 
 const AdminSignIn = lazyWithReload(() => import("@/pages/AdminSignIn"));
+const About = lazyWithReload(() => import("@/pages/About"));
 const Archived = lazyWithReload(() => import("@/pages/Archived"));
 const AuthCallback = lazyWithReload(() => import("@/pages/AuthCallback"));
-const Explore = lazyWithReload(() => import("@/pages/Explore"));
+const MemoMap = lazyWithReload(() => import("@/pages/Map"));
+const Calendar = lazyWithReload(() => import("@/pages/Calendar"));
 const Home = lazyWithReload(() => import("@/pages/Home"));
+// A signed-in user's Home composes at once, so the page's code arrives together with the
+// editing session's and the composer renders with the page, never after it.
+const ComposingHome = lazyWithReload(() => Promise.all([import("@/pages/Home"), preloadMemoEditing()]).then(([page]) => page));
 const Inboxes = lazyWithReload(() => import("@/pages/Inboxes"));
 const MemoDetail = lazyWithReload(() => import("@/pages/MemoDetail"));
 const NotFound = lazyWithReload(() => import("@/pages/NotFound"));
 const PermissionDenied = lazyWithReload(() => import("@/pages/PermissionDenied"));
 const Attachments = lazyWithReload(() => import("@/pages/Attachments"));
 const Setting = lazyWithReload(() => import("@/pages/Setting"));
+const MemoViews = lazyWithReload(() => import("@/pages/MemoViews"));
 const SignIn = lazyWithReload(() => import("@/pages/SignIn"));
 const SignUp = lazyWithReload(() => import("@/pages/SignUp"));
-const UserProfile = lazyWithReload(() => import("@/pages/UserProfile"));
+
+const HomeRoute = () => {
+  const { isIdentityInitialized } = useAuth();
+  const currentUser = useCurrentUser();
+  const location = useLocation();
+  if (!isIdentityInitialized) return null;
+  if (!currentUser && !getCollectionCreator(location.search)) {
+    return <Navigate to={{ pathname: ROUTES.EXPLORE, search: location.search, hash: location.hash }} replace />;
+  }
+  return currentUser ? <ComposingHome /> : <Home />;
+};
+
+const ExploreRoute = () => {
+  const currentUser = useCurrentUser();
+  const location = useLocation();
+  const search = withCollectionCreator(location.search);
+  if (search !== location.search) return <Navigate to={{ pathname: location.pathname, search, hash: location.hash }} replace />;
+  return currentUser ? <ComposingHome /> : <Home />;
+};
 
 // Backward compatibility alias.
 export const Routes = ROUTES;
@@ -62,30 +74,45 @@ export const routeConfig: RouteObject[] = [
           // one-time OAuth state. Keep it outside the guest-only subtree.
           { path: "callback", element: <AuthCallback /> },
           {
-            element: <RequireGuestRoute />,
+            element: <RequireInstanceInitializationRoute />,
             children: [
-              { path: "", element: <SignIn /> },
-              { path: "admin", element: <AdminSignIn /> },
-              { path: "signup", element: <SignUp /> },
+              {
+                element: <RequireGuestRoute />,
+                children: [
+                  { path: "", element: <SignIn /> },
+                  { path: "admin", element: <AdminSignIn /> },
+                  { path: "signup", element: <SignUp /> },
+                ],
+              },
             ],
           },
         ],
       },
-      { index: true, element: <LandingRoute /> },
+      // Backward compatibility: the old `/home` URL now lives at `/`.
+      { path: "home", element: <Navigate to={Routes.HOME} replace /> },
       {
-        path: Routes.ENTRY,
         element: <RootLayout />,
         children: [
           {
             element: <MainLayout />,
             children: [
-              { path: Routes.EXPLORE, element: <Explore /> },
-              { path: "u/:username", element: <UserProfile /> },
+              { index: true, element: <HomeRoute /> },
+              {
+                element: <RequireInstanceInitializationRoute />,
+                children: [{ path: Routes.ABOUT, element: <About /> }],
+              },
+              { path: Routes.EXPLORE, element: <ExploreRoute /> },
+              // Like Timeline, the calendar is public: guests see the memos readable to them.
+              { path: CALENDAR_ROUTE_PATTERN, element: <Calendar /> },
+              { path: Routes.USER_PROFILE, element: <LegacyProfileRedirect /> },
               {
                 element: <RequireAuthRoute />,
                 children: [
-                  { path: Routes.HOME, element: <Home /> },
                   { path: Routes.ARCHIVED, element: <Archived /> },
+                  {
+                    element: <RequireFullInitializationRoute />,
+                    children: [{ path: Routes.VIEWS, element: <MemoViews /> }],
+                  },
                 ],
               },
             ],
@@ -93,11 +120,41 @@ export const routeConfig: RouteObject[] = [
           { path: "memos/:uid", element: <MemoDetail /> },
           { path: "memos/shares/:token", element: <MemoDetail /> },
           {
+            element: <RequireFullInitializationRoute />,
+            children: [{ path: Routes.MAP, element: <MemoMap /> }],
+          },
+          {
             element: <RequireAuthRoute />,
             children: [
-              { path: Routes.ATTACHMENTS, element: <Attachments /> },
-              { path: Routes.INBOX, element: <Inboxes /> },
-              { path: Routes.SETTING, element: <Setting /> },
+              {
+                element: <RequireFullInitializationRoute />,
+                children: [
+                  {
+                    path: SPACE_ROUTE_PATTERN,
+                    children: [
+                      {
+                        element: <SpaceRoute />,
+                        children: [
+                          {
+                            element: <MainLayout />,
+                            children: [
+                              { index: true, element: <HomeRoute /> },
+                              { path: "explore", element: <ExploreRoute /> },
+                              { path: "calendar/:year?/:month?/:day?", element: <Calendar /> },
+                            ],
+                          },
+                          { path: "attachments", element: <Attachments /> },
+                          { path: "map", element: <MemoMap /> },
+                        ],
+                      },
+                      { path: "*", element: <NotFound /> },
+                    ],
+                  },
+                  { path: Routes.ATTACHMENTS, element: <Attachments /> },
+                  { path: Routes.INBOX, element: <Inboxes /> },
+                  { path: Routes.SETTING, element: <Setting /> },
+                ],
+              },
             ],
           },
           { path: "403", element: <PermissionDenied /> },

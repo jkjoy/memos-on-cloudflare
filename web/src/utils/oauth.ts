@@ -1,6 +1,4 @@
 const STATE_STORAGE_KEY = "oauth_state";
-const STATE_STORAGE_PREFIX = "oauth_state:";
-const STATE_COOKIE_PREFIX = "oauth_state_";
 const STATE_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
 
 export type OAuthFlowMode = "signin" | "link";
@@ -90,7 +88,7 @@ export async function storeOAuthState(
   };
 
   try {
-    persistOAuthState(stateData);
+    sessionStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(stateData));
   } catch (error) {
     console.error("Failed to store OAuth state:", error);
     throw new Error("Failed to initialize OAuth flow");
@@ -105,28 +103,30 @@ export function validateOAuthState(
   stateParam: string,
 ): { identityProviderName: string; flowMode: OAuthFlowMode; returnUrl?: string; linkingUserName?: string; codeVerifier?: string } | null {
   try {
-    const stateData = readOAuthState(stateParam);
-    if (!stateData) {
+    const storedData = sessionStorage.getItem(STATE_STORAGE_KEY);
+    if (!storedData) {
       console.error("No OAuth state found in storage");
       return null;
     }
 
+    const stateData: OAuthState = JSON.parse(storedData);
+
     // Check if state has expired
     if (Date.now() - stateData.timestamp > STATE_EXPIRY_MS) {
       console.error("OAuth state has expired");
-      removeOAuthState(stateData.state);
+      sessionStorage.removeItem(STATE_STORAGE_KEY);
       return null;
     }
 
     // Validate state matches (CSRF protection)
     if (stateData.state !== stateParam) {
       console.error("OAuth state mismatch - possible CSRF attack");
-      removeOAuthState(stateData.state);
+      sessionStorage.removeItem(STATE_STORAGE_KEY);
       return null;
     }
 
     // State is valid, clean up and return data
-    removeOAuthState(stateData.state);
+    sessionStorage.removeItem(STATE_STORAGE_KEY);
     return {
       identityProviderName: stateData.identityProviderName,
       flowMode: stateData.flowMode || "signin",
@@ -136,7 +136,7 @@ export function validateOAuthState(
     };
   } catch (error) {
     console.error("Failed to validate OAuth state:", error);
-    removeOAuthState(stateParam);
+    sessionStorage.removeItem(STATE_STORAGE_KEY);
     return null;
   }
 }
@@ -144,186 +144,17 @@ export function validateOAuthState(
 // Clean up expired OAuth states (call on app init)
 export function cleanupExpiredOAuthState(): void {
   try {
-    cleanupExpiredOAuthStatesInStorage(sessionStorage);
-    cleanupExpiredOAuthStatesInStorage(localStorage);
-    cleanupExpiredOAuthStateCookies();
-  } catch {
-    // If cleanup fails for one storage, remove the legacy key from both.
-    sessionStorage.removeItem(STATE_STORAGE_KEY);
-    localStorage.removeItem(STATE_STORAGE_KEY);
-  }
-}
-
-function persistOAuthState(stateData: OAuthState): void {
-  const payload = JSON.stringify(stateData);
-  const stateKey = getOAuthStateKey(stateData.state);
-  const stateCookieKey = getOAuthStateCookieKey(stateData.state);
-
-  sessionStorage.setItem(stateKey, payload);
-  sessionStorage.setItem(STATE_STORAGE_KEY, payload);
-
-  try {
-    localStorage.setItem(stateKey, payload);
-    localStorage.setItem(STATE_STORAGE_KEY, payload);
-  } catch {
-    // localStorage can be unavailable in privacy modes. sessionStorage remains
-    // the primary store; localStorage is only a resilience fallback.
-  }
-
-  setCookie(stateCookieKey, payload, Math.ceil(STATE_EXPIRY_MS / 1000));
-}
-
-function readOAuthState(stateParam: string): OAuthState | null {
-  const stateKey = getOAuthStateKey(stateParam);
-  const stateCookieKey = getOAuthStateCookieKey(stateParam);
-  const fromSession = parseOAuthState(sessionStorage.getItem(stateKey));
-  if (fromSession) {
-    return fromSession;
-  }
-
-  const fromLocal = parseOAuthState(safeGetLocalStorageItem(stateKey));
-  if (fromLocal) {
-    try {
-      sessionStorage.setItem(stateKey, JSON.stringify(fromLocal));
-    } catch {
-      // Best effort only.
+    const storedData = sessionStorage.getItem(STATE_STORAGE_KEY);
+    if (!storedData) {
+      return;
     }
-    return fromLocal;
-  }
 
-  const legacy = parseOAuthState(sessionStorage.getItem(STATE_STORAGE_KEY)) ?? parseOAuthState(safeGetLocalStorageItem(STATE_STORAGE_KEY));
-  if (legacy && legacy.state === stateParam) {
-    return legacy;
-  }
-
-  const fromCookie = parseOAuthState(getCookie(stateCookieKey));
-  if (fromCookie) {
-    try {
-      sessionStorage.setItem(stateKey, JSON.stringify(fromCookie));
-    } catch {
-      // Best effort only.
+    const stateData: OAuthState = JSON.parse(storedData);
+    if (Date.now() - stateData.timestamp > STATE_EXPIRY_MS) {
+      sessionStorage.removeItem(STATE_STORAGE_KEY);
     }
-    return fromCookie;
-  }
-
-  return null;
-}
-
-function removeOAuthState(stateParam: string): void {
-  const stateKey = getOAuthStateKey(stateParam);
-  const stateCookieKey = getOAuthStateCookieKey(stateParam);
-  sessionStorage.removeItem(stateKey);
-
-  const legacy = parseOAuthState(sessionStorage.getItem(STATE_STORAGE_KEY));
-  if (legacy?.state === stateParam) {
+  } catch {
+    // If parsing fails, remove the corrupted data
     sessionStorage.removeItem(STATE_STORAGE_KEY);
   }
-
-  try {
-    localStorage.removeItem(stateKey);
-    const localLegacy = parseOAuthState(localStorage.getItem(STATE_STORAGE_KEY));
-    if (localLegacy?.state === stateParam) {
-      localStorage.removeItem(STATE_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore localStorage failures during cleanup.
-  }
-
-  deleteCookie(stateCookieKey);
-}
-
-function cleanupExpiredOAuthStatesInStorage(storage: Storage): void {
-  const keysToRemove: string[] = [];
-
-  for (let i = 0; i < storage.length; i++) {
-    const key = storage.key(i);
-    if (!key) {
-      continue;
-    }
-    if (key !== STATE_STORAGE_KEY && !key.startsWith(STATE_STORAGE_PREFIX)) {
-      continue;
-    }
-
-    const stateData = parseOAuthState(storage.getItem(key));
-    if (!stateData || Date.now() - stateData.timestamp > STATE_EXPIRY_MS) {
-      keysToRemove.push(key);
-    }
-  }
-
-  for (const key of keysToRemove) {
-    storage.removeItem(key);
-  }
-}
-
-function cleanupExpiredOAuthStateCookies(): void {
-  for (const name of listCookieNames()) {
-    if (!name.startsWith(STATE_COOKIE_PREFIX)) {
-      continue;
-    }
-
-    const stateData = parseOAuthState(getCookie(name));
-    if (!stateData || Date.now() - stateData.timestamp > STATE_EXPIRY_MS) {
-      deleteCookie(name);
-    }
-  }
-}
-
-function getOAuthStateKey(state: string): string {
-  return `${STATE_STORAGE_PREFIX}${state}`;
-}
-
-function getOAuthStateCookieKey(state: string): string {
-  return `${STATE_COOKIE_PREFIX}${state}`;
-}
-
-function parseOAuthState(value: string | null): OAuthState | null {
-  if (!value) {
-    return null;
-  }
-
-  try {
-    return JSON.parse(value) as OAuthState;
-  } catch {
-    return null;
-  }
-}
-
-function safeGetLocalStorageItem(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function setCookie(name: string, value: string, maxAgeSeconds: number): void {
-  document.cookie = `${name}=${encodeURIComponent(value)}; Max-Age=${maxAgeSeconds}; Path=/; SameSite=Lax${getSecureCookieSuffix()}`;
-}
-
-function getCookie(name: string): string | null {
-  const prefix = `${name}=`;
-  for (const cookie of document.cookie.split("; ")) {
-    if (cookie.startsWith(prefix)) {
-      return decodeURIComponent(cookie.slice(prefix.length));
-    }
-  }
-  return null;
-}
-
-function deleteCookie(name: string): void {
-  document.cookie = `${name}=; Max-Age=0; Path=/; SameSite=Lax${getSecureCookieSuffix()}`;
-}
-
-function listCookieNames(): string[] {
-  if (!document.cookie) {
-    return [];
-  }
-  return document.cookie
-    .split("; ")
-    .map((cookie) => cookie.split("=")[0])
-    .filter(Boolean);
-}
-
-function getSecureCookieSuffix(): string {
-  return window.location.protocol === "https:" ? "; Secure" : "";
 }

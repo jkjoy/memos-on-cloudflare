@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
+    "fflate": "0.8.2",
     "hono": "^4.12.18",
     "jose": "^6.0.0"
   },

@@ -1,62 +1,46 @@
 import { create } from "@bufbuild/protobuf";
-import { useEffect, useMemo, useState } from "react";
-import { memoServiceClient } from "@/connect";
-import type { MemoRelation } from "@/types/proto/api/v1/memo_service_pb";
-import { MemoRelation_Memo, MemoRelation_MemoSchema } from "@/types/proto/api/v1/memo_service_pb";
+import { timestampDate } from "@bufbuild/protobuf/wkt";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import { findMemoInCollectionQueries, memoDetailQueryOptions } from "@/hooks/useMemoQueries";
+import { type MemoRelation_MemoRef, MemoRelation_MemoRefSchema } from "@/types/proto/api/memo_service_pb";
+import { formatRelationDate } from "./relationHelpers";
 
-export const useResolvedRelationMemos = (relations: MemoRelation[]) => {
-  const [resolvedMemos, setResolvedMemos] = useState<Record<string, MemoRelation_Memo>>({});
+const useRelationMemoQueries = (memoNames: string[], options?: { enabled?: boolean }) => {
+  const client = useQueryClient();
+  const names = Array.from(new Set(memoNames.filter(Boolean)));
+  const queries = useQueries({
+    queries: names.map((name) => ({
+      ...memoDetailQueryOptions(name),
+      enabled: options?.enabled ?? true,
+      initialData: () => findMemoInCollectionQueries(client, name, true),
+    })),
+  });
+  return { names, queries };
+};
 
-  const missingMemoNames = useMemo(() => {
-    const names = new Set<string>();
-
-    for (const relation of relations) {
-      for (const memo of [relation.memo, relation.relatedMemo]) {
-        if (memo?.name && !memo.snippet && !resolvedMemos[memo.name]) {
-          names.add(memo.name);
-        }
-      }
+export const useResolvedRelationMemos = (memoNames: string[], options?: { enabled?: boolean }) => {
+  const { names, queries } = useRelationMemoQueries(memoNames, options);
+  const resolved: Record<string, MemoRelation_MemoRef | null> = {};
+  queries.forEach((query, index) => {
+    if (query.data === null) resolved[names[index]] = null;
+    else if (query.data) {
+      resolved[names[index]] = create(MemoRelation_MemoRefSchema, { name: query.data.name, snippet: query.data.snippet });
     }
+  });
+  return resolved;
+};
 
-    return [...names];
-  }, [relations, resolvedMemos]);
-
-  useEffect(() => {
-    if (missingMemoNames.length === 0) {
-      return;
-    }
-
-    let cancelled = false;
-
-    void (async () => {
-      try {
-        const memos = await Promise.all(
-          missingMemoNames.map(async (name) => {
-            const memo = await memoServiceClient.getMemo({ name });
-            return create(MemoRelation_MemoSchema, { name: memo.name, snippet: memo.snippet });
-          }),
-        );
-
-        if (cancelled) {
-          return;
-        }
-
-        setResolvedMemos((prev) => {
-          const next = { ...prev };
-          for (const memo of memos) {
-            next[memo.name] = memo;
-          }
-          return next;
-        });
-      } catch {
-        // Keep existing relation data when snippet hydration fails.
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [missingMemoNames]);
-
-  return resolvedMemos;
+/**
+ * Each related memo's date for its row, formatted for the reader's language. It reads the same
+ * queries as {@link useResolvedRelationMemos}, so it adds no requests of its own.
+ */
+export const useRelationMemoDates = (memoNames: string[], options?: { enabled?: boolean }) => {
+  const { i18n } = useTranslation();
+  const { names, queries } = useRelationMemoQueries(memoNames, options);
+  const dates: Record<string, string | undefined> = {};
+  queries.forEach((query, index) => {
+    if (query.data?.createTime) dates[names[index]] = formatRelationDate(timestampDate(query.data.createTime), i18n.language);
+  });
+  return dates;
 };

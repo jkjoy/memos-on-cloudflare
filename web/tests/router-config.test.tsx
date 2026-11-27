@@ -1,8 +1,10 @@
 import { isValidElement } from "react";
-import type { RouteObject } from "react-router-dom";
+import { matchRoutes, type RouteObject } from "react-router-dom";
 import { describe, expect, it } from "vitest";
-import { routeConfig, ROUTES } from "@/router";
-import { LandingRoute, RequireAuthRoute, RequireGuestRoute } from "@/router/guards";
+import { ROUTES, routeConfig } from "@/router";
+import { RequireAuthRoute, RequireFullInitializationRoute, RequireGuestRoute, RequireInstanceInitializationRoute } from "@/router/guards";
+import { CALENDAR_ROUTE_PATTERN, SPACE_ROUTE_PATTERN } from "@/router/routes";
+import { SpaceRoute } from "@/router/SpaceRoute";
 
 // Walk the nested route config and find the first route with the given path,
 // starting from the provided roots. Returns undefined if nothing matches.
@@ -39,10 +41,21 @@ function hasAncestorOfType(routes: RouteObject[], path: string, guardType: unkno
 }
 
 describe("router configuration", () => {
-  it("mounts the LandingRoute at the entry index", () => {
-    const root = routeConfig[0];
-    const indexRoute = root.children?.find((r) => r.index);
-    expect(elementType(indexRoute)).toBe(LandingRoute);
+  it.each([
+    "/spaces/product",
+    "/spaces/product/explore",
+    "/spaces/product/calendar/2026/09",
+    "/spaces/product/attachments",
+  ])("gates %s with authentication and Space access", (path) => {
+    const types = matchRoutes(routeConfig, path)?.map(({ route }) => elementType(route));
+    expect(types).toContain(RequireAuthRoute);
+    expect(types).toContain(SpaceRoute);
+    expect(findByPath(routeConfig, SPACE_ROUTE_PATTERN)).toBeDefined();
+  });
+  it("keeps unknown Space subroutes outside collection pages", () => {
+    const matches = matchRoutes(routeConfig, "/spaces/product/unknown");
+    expect(matches?.at(-1)?.route.path).toBe("*");
+    expect(matches?.map(({ route }) => elementType(route))).not.toContain(SpaceRoute);
   });
 
   it("keeps /auth/callback outside the guest-only guard", () => {
@@ -54,17 +67,43 @@ describe("router configuration", () => {
   it("wraps the remaining /auth children in RequireGuestRoute", () => {
     for (const path of ["", "admin", "signup"]) {
       expect(hasAncestorOfType(routeConfig, path, RequireGuestRoute)).toBe(true);
+      expect(hasAncestorOfType(routeConfig, path, RequireInstanceInitializationRoute)).toBe(true);
     }
   });
 
   it("wraps authenticated-only pages in RequireAuthRoute", () => {
-    for (const path of [ROUTES.HOME, ROUTES.ARCHIVED, ROUTES.ATTACHMENTS, ROUTES.INBOX, ROUTES.SETTING]) {
+    for (const path of [ROUTES.ARCHIVED, ROUTES.VIEWS, ROUTES.ATTACHMENTS, ROUTES.INBOX, ROUTES.SETTING]) {
       expect(hasAncestorOfType(routeConfig, path, RequireAuthRoute)).toBe(true);
     }
   });
 
+  it("keeps non-feed pages behind their full initialization requirements", () => {
+    for (const path of [ROUTES.VIEWS, ROUTES.ATTACHMENTS, ROUTES.MAP, ROUTES.INBOX, ROUTES.SETTING]) {
+      expect(hasAncestorOfType(routeConfig, path, RequireFullInitializationRoute)).toBe(true);
+    }
+    expect(hasAncestorOfType(routeConfig, ROUTES.ABOUT, RequireInstanceInitializationRoute)).toBe(true);
+  });
+
+  it("does not register a dedicated new memo route", () => {
+    expect(findByPath(routeConfig, "/new")).toBeUndefined();
+  });
+
+  it("leaves memo feeds available for early queries", () => {
+    for (const path of [ROUTES.EXPLORE, ROUTES.ARCHIVED, CALENDAR_ROUTE_PATTERN, "memos/:uid", "memos/shares/:token", "u/:username"]) {
+      expect(hasAncestorOfType(routeConfig, path, RequireFullInitializationRoute)).toBe(false);
+    }
+  });
+
   it("leaves public pages outside RequireAuthRoute", () => {
-    for (const path of [ROUTES.EXPLORE, "memos/:uid", "memos/shares/:token", "u/:username"]) {
+    for (const path of [
+      ROUTES.ABOUT,
+      ROUTES.EXPLORE,
+      CALENDAR_ROUTE_PATTERN,
+      ROUTES.MAP,
+      "memos/:uid",
+      "memos/shares/:token",
+      "u/:username",
+    ]) {
       expect(hasAncestorOfType(routeConfig, path, RequireAuthRoute)).toBe(false);
     }
   });

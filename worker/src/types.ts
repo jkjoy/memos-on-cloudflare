@@ -26,4 +26,5 @@ export interface JWTClaims {
   exp: number;
   iat: number;
   tid?: string;
+  sessionVersion?: number;
 }

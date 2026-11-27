@@ -1,7 +1,8 @@
-import tailwindcss from "@tailwindcss/vite";
-import react from "@vitejs/plugin-react";
+import babel from "@rolldown/plugin-babel";
+import react, { reactCompilerPreset } from "@vitejs/plugin-react";
 import { resolve } from "path";
 import { defineConfig } from "vite";
+import tailwindcss from "@tailwindcss/vite";
 
 let devProxyServer = "http://localhost:8787";
 if (process.env.DEV_PROXY_SERVER && process.env.DEV_PROXY_SERVER.length > 0) {
@@ -9,24 +10,20 @@ if (process.env.DEV_PROXY_SERVER && process.env.DEV_PROXY_SERVER.length > 0) {
   devProxyServer = process.env.DEV_PROXY_SERVER;
 }
 
-// https://vitejs.dev/config/
+// https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss()],
   server: {
     host: "0.0.0.0",
     port: 3001,
     proxy: {
-      "^/api/v1/sse": {
+      "^/api/sse": {
         target: devProxyServer,
         xfwd: true,
         // SSE requires no response buffering and longer timeout.
         timeout: 0,
       },
       "^/api": {
-        target: devProxyServer,
-        xfwd: true,
-      },
-      "^/memos.api.v1": {
         target: devProxyServer,
         xfwd: true,
       },
@@ -39,21 +36,22 @@ export default defineConfig({
   resolve: {
     alias: {
       "@/": `${resolve(__dirname, "src")}/`,
-      "@bufbuild/protobuf/codegenv2": resolve(__dirname, "src/shims/protobuf-codegenv2.ts"),
-      "@bufbuild/protobuf/wkt": resolve(__dirname, "src/shims/protobuf-wkt.ts"),
-      "@bufbuild/protobuf": resolve(__dirname, "src/shims/protobuf.ts"),
-      "@connectrpc/connect-web": resolve(__dirname, "src/shims/connect-web.ts"),
-      "@connectrpc/connect": resolve(__dirname, "src/shims/connect.ts"),
     },
   },
   build: {
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks: {
-          "router-vendor": ["react-router-dom"],
-          "utils-vendor": ["dayjs", "lodash-es"],
-          "mermaid-vendor": ["mermaid"],
-          "leaflet-vendor": ["leaflet", "react-leaflet"],
+        codeSplitting: {
+          groups: [
+            {
+              name: "utils-vendor",
+              test: /node_modules[\\/](dayjs|lodash-es)([\\/]|$)/,
+            },
+            {
+              name: "leaflet-vendor",
+              test: /node_modules[\\/]leaflet([\\/]|$)/,
+            },
+          ],
         },
       },
     },

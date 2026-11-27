@@ -128,3 +128,12 @@ export async function getInstanceSetting(
   }
   return null;
 }
+
+export async function getInstanceAccessMode(db: D1Database) {
+  const setting = await getInstanceSetting(db, "ACCESS");
+  const general = setting ? null : await getInstanceSetting(db, "GENERAL");
+  const mode = setting ? JSON.parse(setting.value).accessMode : undefined;
+  return mode === 1 || mode === "INSTANCE_ACCESS_MODE_PRIVATE" || (general && JSON.parse(general.value).disallowPublicAccess)
+    ? "INSTANCE_ACCESS_MODE_PRIVATE"
+    : "INSTANCE_ACCESS_MODE_PUBLIC";
+}
