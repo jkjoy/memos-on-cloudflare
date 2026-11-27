@@ -921,8 +921,13 @@ memoRoutes.patch("/:id", authRequired, async (c) => {
   if (relations !== undefined) await relationDB.setRelations(c.env.DB, memo.id, relations);
 
   const creatorName = updated.creator_id === user.id ? user.username : (await c.env.DB.prepare("SELECT username FROM user WHERE id = ?").bind(updated.creator_id).first<{ username: string }>())?.username;
-  const enrichedMemo = await enrichMemo(c.env.DB, updated, creatorName, user, c.req.path.startsWith("/api/v1/"));
+  const legacy = c.req.path.startsWith("/api/v1/");
+  const enrichedMemo = await enrichMemo(c.env.DB, updated, creatorName, user, legacy);
   enqueueMemoWebhook(c, "memo.updated", updated.creator_id, enrichedMemo, user);
+  if (!legacy && updateData.visibility === "PUBLIC" && updated.row_status === "NORMAL") {
+    const attachments = await addPublicAttachmentUrls(c.env, enrichedMemo.attachments, c.executionCtx);
+    return c.json({ ...enrichedMemo, attachments });
+  }
   return c.json(enrichedMemo);
 });
 

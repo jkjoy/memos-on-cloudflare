@@ -20,7 +20,7 @@ const publicMemo = `memo.visibility = 'PUBLIC' AND memo.row_status = 'NORMAL'
   AND (SELECT private FROM public_attachment_instance_access) = 0`;
 
 function publicOrigin(env: Env) {
-  if (!env.PUBLIC_BUCKET || !env.R2_PUBLIC_URL?.trim()) return undefined;
+  if (!env.R2_PUBLIC_URL?.trim()) return undefined;
   try {
     const url = new URL(env.R2_PUBLIC_URL.trim());
     if (url.protocol === "https:" && !url.username && !url.password && url.pathname === "/" && !url.search && !url.hash) {
@@ -63,10 +63,15 @@ export async function revokePublicAttachments(env: Env, attachmentIds: number[])
   }
 }
 
+function publicObjectPath(key: string) {
+  const segments = key.split("/");
+  if (segments.some((segment) => !segment || segment === "." || segment === "..")) return;
+  return segments.map((segment) => encodeURIComponent(segment.toWellFormed())).join("/");
+}
+
 async function publishAttachment(env: Env, bucket: R2Bucket, attachment: Candidate): Promise<string | undefined> {
   const db = env.DB;
   const type = attachment.type.split(";")[0].trim().toLowerCase();
-  if (!publicMediaTypes.has(type)) return;
   const key = `published/${crypto.randomUUID()}`;
   const claim = await db.prepare(`INSERT INTO public_attachment (attachment_id, object_key, state)
     SELECT attachment.id, ?, 'publishing' FROM attachment JOIN memo ON memo.id = attachment.memo_id
@@ -106,13 +111,15 @@ export async function addPublicAttachmentUrls<T extends { name: string }>(
 ): Promise<(T & { publicUrl?: string })[]> {
   const origin = publicOrigin(env);
   const bucket = env.PUBLIC_BUCKET;
-  if (!origin || !bucket || !attachments.length) return attachments;
+  if (!origin || !attachments.length) return attachments;
 
   const uids = JSON.stringify(attachments.map(({ name }) => name.slice("attachments/".length)));
+  const mirrorFields = bucket ? "public_attachment.object_key, public_attachment.state" : "NULL AS object_key, NULL AS state";
+  const mirrorJoin = bucket ? "LEFT JOIN public_attachment ON public_attachment.attachment_id = attachment.id" : "";
   const candidates = await env.DB.prepare(`SELECT attachment.id, attachment.uid, attachment.reference, attachment.type,
-    public_attachment.object_key, public_attachment.state
+    ${mirrorFields}
     FROM attachment JOIN memo ON memo.id = attachment.memo_id
-    LEFT JOIN public_attachment ON public_attachment.attachment_id = attachment.id
+    ${mirrorJoin}
     WHERE attachment.uid IN (SELECT value FROM json_each(?))
       AND attachment.storage_type = 'R2' AND attachment.reference != '' AND ${publicMemo}`)
     .bind(uids).all<Candidate>().catch((error) => {
@@ -120,16 +127,19 @@ export async function addPublicAttachmentUrls<T extends { name: string }>(
       return null;
     });
   if (!candidates) return attachments;
-  const { results } = candidates;
+  const eligible = candidates.results.filter((item) => publicMediaTypes.has(item.type.split(";")[0].trim().toLowerCase()));
 
   const urls = new Map<string, string>();
-  for (const item of results) {
-    if (item.state === "ready" && item.object_key) urls.set(`attachments/${item.uid}`, `${origin}/${item.object_key}`);
+  for (const item of eligible) {
+    const key = bucket ? (item.state === "ready" ? item.object_key : null) : item.reference;
+    if (!key) continue;
+    const path = publicObjectPath(key);
+    if (path) urls.set(`attachments/${item.uid}`, `${origin}/${path}`);
   }
   // Limit new R2 copies per request. Other attachments keep their Worker URLs
   // and can be copied on a subsequent read.
-  const pending = results.filter((item) => !item.state && publicMediaTypes.has(item.type.split(";")[0].trim().toLowerCase())).slice(0, 4);
-  if (pending.length) {
+  const pending = bucket ? eligible.filter((item) => !item.state).slice(0, 4) : [];
+  if (bucket && pending.length) {
     const copies = Promise.allSettled(pending.map((item) => publishAttachment(env, bucket, item)));
     ctx.waitUntil(copies);
     for (const [index, copy] of (await copies).entries()) {

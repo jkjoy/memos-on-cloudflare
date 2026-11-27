@@ -160,7 +160,7 @@ npm run dev:web
 |------|------|------|
 | `JWT_SECRET` | JWT 签名密钥，生产环境必须使用强随机字符串 | 是 |
 | `INSTANCE_NAME` | 实例名称，显示在页面标题 | 否 |
-| `R2_PUBLIC_URL` | 公开附件桶的 HTTPS 自定义域名，与 `PUBLIC_BUCKET` 一起配置 | 否 |
+| `R2_PUBLIC_URL` | 附件直连使用的 HTTPS 自定义域名，默认指向 `BUCKET` | 否 |
 
 生产环境通过 `wrangler secret put` 设置敏感变量，非敏感变量在 `wrangler.toml` 的 `[vars]` 中配置。
 
@@ -183,11 +183,11 @@ npm run dev:web
 
 ### 公开附件直连 R2
 
-1. 新建一个独立的公开 R2 桶。在桶的「设置 → 自定义域名」添加域名，例如 `files.example.com`。原有 `BUCKET` 保存附件原件和上传分片，保持私有。
-2. 在 `wrangler.toml` 的 `[vars]` 中启用 `R2_PUBLIC_URL = "https://files.example.com"`，并把配置示例里的 `PUBLIC_BUCKET` 绑定到新桶。
-3. 应用 D1 迁移并部署 Worker。已有公开附件会在读取时逐步生成副本。
+在 `BUCKET` 的「设置 → 自定义域名」添加域名，在 `wrangler.toml` 的 `[vars]` 中设置 `R2_PUBLIC_URL = "https://files.example.com"`，应用 D1 迁移并部署 Worker。公开 Memo 的图片、音频和视频会使用原件对象键。已有私有 Memo 改为公开时，原件就地可用，API 会补上直链。应用内的私有附件仍由 Worker 鉴权并读取。
 
-Worker 只为公开实例中的正常公开备忘录生成媒体副本。私有附件、分享链接和需要服务端处理的资源仍通过 Worker。副本响应使用 `Cache-Control: no-store`，让撤回后旧链接立即失效。自定义域名上的缓存规则应遵循此响应头。首次生成副本时会产生额外的 R2 读取、写入和存储用量。
+R2 自定义域名按桶提供访问。单桶模式下，知道对象路径的人可以读取该桶的原件或上传分片。Memo 改回私有或归档后，Memos 停止返回直链，已经发出的 URL 仍按 R2 域名的规则访问。
+
+需要随 Memo 权限撤回直链的部署可以用独立副本桶。保持原件桶私有，把自定义域名绑定到独立桶，并在 `wrangler.toml` 中启用 `PUBLIC_BUCKET` 绑定指向该桶。应用 D1 迁移 `0011` 后，Worker 会按需为公开 Memo 生成副本。副本响应带 `Cache-Control: no-store`，域名的缓存规则应遵循此响应头。首次复制会产生额外的 R2 读取、写入和存储用量。
 
 如果权限变更遇到正在生成的公开副本，Worker 返回 `409`，待生成完成后可重试。如果发布异常中断，先禁用公开域名并移除 `R2_PUBLIC_URL`，确认发布已停止后，再清理对应的 R2 对象和 D1 记录。
 
