@@ -160,6 +160,7 @@ npm run dev:web
 |------|------|------|
 | `JWT_SECRET` | JWT 签名密钥，生产环境必须使用强随机字符串 | 是 |
 | `INSTANCE_NAME` | 实例名称，显示在页面标题 | 否 |
+| `R2_PUBLIC_URL` | 公开附件桶的 HTTPS 自定义域名，与 `PUBLIC_BUCKET` 一起配置 | 否 |
 
 生产环境通过 `wrangler secret put` 设置敏感变量，非敏感变量在 `wrangler.toml` 的 `[vars]` 中配置。
 
@@ -169,6 +170,7 @@ npm run dev:web
 |--------|------|------|
 | `DB` | D1 Database | 存储用户、备忘录、设置等所有结构化数据 |
 | `BUCKET` | R2 Bucket | 存储附件文件（图片、音频、文档） |
+| `PUBLIC_BUCKET` | R2 Bucket | 可选。存放公开备忘录的图片、音频和视频副本 |
 | `AI` | Workers AI | 音频转写（@cf/openai/whisper） |
 | `ASSETS` | Static Assets | 托管前端构建产物 |
 
@@ -178,6 +180,18 @@ npm run dev:web
 
 1. Workers & Pages → cfmemos → Settings → Domains & Routes
 2. 添加自定义域名（需要域名已在 Cloudflare DNS 中）
+
+### 公开附件直连 R2
+
+1. 新建一个独立的公开 R2 桶。在桶的「设置 → 自定义域名」添加域名，例如 `files.example.com`。原有 `BUCKET` 保存附件原件和上传分片，保持私有。
+2. 在 `wrangler.toml` 的 `[vars]` 中启用 `R2_PUBLIC_URL = "https://files.example.com"`，并把配置示例里的 `PUBLIC_BUCKET` 绑定到新桶。
+3. 应用 D1 迁移并部署 Worker。已有公开附件会在读取时逐步生成副本。
+
+Worker 只为公开实例中的正常公开备忘录生成媒体副本。私有附件、分享链接和需要服务端处理的资源仍通过 Worker。副本响应使用 `Cache-Control: no-store`，让撤回后旧链接立即失效。自定义域名上的缓存规则应遵循此响应头。首次生成副本时会产生额外的 R2 读取、写入和存储用量。
+
+如果权限变更遇到正在生成的公开副本，Worker 返回 `409`，待生成完成后可重试。如果发布异常中断，先禁用公开域名并移除 `R2_PUBLIC_URL`，确认发布已停止后，再清理对应的 R2 对象和 D1 记录。
+
+停用直连时，先移除 `R2_PUBLIC_URL` 并保留 `PUBLIC_BUCKET`，让 Worker 可以继续撤回已有副本。彻底拆除公开桶时，先关闭该桶的公开域名，在停用直连后清理副本及对应的 `public_attachment` 记录，再移除桶绑定。
 
 ## 功能特性
 

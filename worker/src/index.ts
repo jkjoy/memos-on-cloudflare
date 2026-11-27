@@ -99,6 +99,9 @@ app.notFound((c) => {
 });
 
 app.onError((err, c) => {
+  if (err.message.includes("Public attachment revocation required")) {
+    return c.json({ code: 10, message: "Public attachment publication changed concurrently. Retry the request.", details: [] }, 409);
+  }
   if (err.message?.includes("Method Not Allowed")) {
     return c.json({ code: 12, message: "Method Not Allowed", details: [] }, 405);
   }

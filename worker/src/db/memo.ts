@@ -1,4 +1,5 @@
-import type { UserPayload } from "../types";
+import type { Env, UserPayload } from "../types";
+import { findPublicAttachmentIds, revokePublicAttachments } from "../public-attachments";
 import { getInstanceAccessMode } from "./setting";
 
 export interface MemoRow {
@@ -237,12 +238,19 @@ export async function updateMemo(
   return db.prepare(query).bind(...values).first<MemoRow>();
 }
 
-export async function deleteMemo(db: D1Database, id: number): Promise<string[]> {
+export async function deleteMemo(env: Env, id: number): Promise<string[]> {
+  const db = env.DB;
   const subtree = `WITH RECURSIVE subtree(id, uid) AS (
     SELECT id, uid FROM memo WHERE id = ?
     UNION
     SELECT memo.id, memo.uid FROM memo JOIN subtree ON json_extract(memo.payload, '$.parent') = 'memos/' || subtree.uid
   )`;
+  const mirrors = await findPublicAttachmentIds(env,
+    `${subtree} SELECT attachment.id FROM public_attachment JOIN attachment ON attachment.id = public_attachment.attachment_id
+     WHERE attachment.memo_id IN (SELECT id FROM subtree)`,
+    id,
+  );
+  await revokePublicAttachments(env, mirrors);
   const [attachments] = await db.batch<{ reference: string }>([
     db.prepare(`${subtree} SELECT reference FROM attachment WHERE memo_id IN (SELECT id FROM subtree) AND storage_type = 'R2'`).bind(id),
     db.prepare(`${subtree} DELETE FROM attachment WHERE memo_id IN (SELECT id FROM subtree)`).bind(id),

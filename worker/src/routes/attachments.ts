@@ -8,6 +8,7 @@ import { createErrorBody } from "../error";
 import * as memoDB from "../db/memo";
 import { buildAttachmentFilterWhere, MemoFilterError } from "../filter/memo-filter";
 import { detectAndroidMotionPhoto } from "../motion-photo";
+import { addPublicAttachmentUrls, revokePublicAttachments } from "../public-attachments";
 
 type AttApp = { Bindings: Env; Variables: { user: UserPayload } };
 
@@ -304,6 +305,7 @@ async function finishUpload(c: AttachmentContext, upload: UploadRow) {
       }
     }
     const payload = spec.replace ? spec.payload : await withDetectedMotionPhoto(BUCKET, key, spec.uid, spec.type, upload.total_size, spec.payload);
+    if (spec.replace) await revokePublicAttachments(c.env, [spec.replace.id]);
     const updated = spec.replace
       ? await DB.prepare(
         `UPDATE attachment SET filename = ?, type = ?, size = ?, reference = ?, payload = ?, updated_ts = unixepoch()
@@ -564,9 +566,10 @@ attachmentRoutes.get("/", authRequired, async (c) => {
   ).bind(...params, pageSize, offset).all<AttachmentRow>();
 
   const nextPageToken = offset + pageSize < total ? btoa(String(offset + pageSize)) : "";
+  const attachments = results.map((attachment) => formatAttachment(attachment, undefined, legacy));
 
   return c.json({
-    attachments: results.map((attachment) => formatAttachment(attachment, undefined, legacy)),
+    attachments: legacy ? attachments : await addPublicAttachmentUrls(c.env, attachments, c.executionCtx),
     nextPageToken,
     ...(legacy ? { totalSize: total } : {}),
   });
@@ -580,7 +583,11 @@ attachmentRoutes.get("/:id", authOptional, async (c) => {
   if (deniedStatus) {
     return c.json({ error: deniedStatus === 401 ? "Authentication required" : "Permission denied" }, deniedStatus);
   }
-  return c.json(formatAttachment(att, undefined, c.req.path.startsWith("/api/v1/")));
+  const legacy = c.req.path.startsWith("/api/v1/");
+  const attachment = formatAttachment(att, undefined, legacy);
+  if (legacy) return c.json(attachment);
+  const [published] = await addPublicAttachmentUrls(c.env, [attachment], c.executionCtx);
+  return c.json(published);
 });
 
 // Update attachment
@@ -608,6 +615,7 @@ attachmentRoutes.patch("/:id", authRequired, async (c) => {
   if (legacy && (body.memoId !== undefined || body.memo !== undefined)) {
     const resolvedMemo = await resolveWritableMemoId(c.env.DB, user, body.memo ?? body.memoId ?? null);
     if ("error" in resolvedMemo) return c.json({ error: resolvedMemo.error }, resolvedMemo.status);
+    if (resolvedMemo.memoId !== att.memo_id) await revokePublicAttachments(c.env, [att.id]);
     updates.push("memo_id = ?");
     params.push(resolvedMemo.memoId);
   }
@@ -633,6 +641,7 @@ attachmentRoutes.delete("/:id", authRequired, async (c) => {
     return c.json({ error: "Permission denied" }, 403);
   }
 
+  await revokePublicAttachments(c.env, [att.id]);
   const deleted = await c.env.DB.prepare("DELETE FROM attachment WHERE id = ? RETURNING reference, storage_type")
     .bind(att.id).first<Pick<AttachmentRow, "reference" | "storage_type">>();
   if (deleted?.reference && deleted.storage_type === "R2") c.executionCtx.waitUntil(c.env.BUCKET.delete(deleted.reference));
@@ -653,9 +662,11 @@ attachmentRoutes.post("/:action", authRequired, async (c) => {
   const deletableAttachments = attachments.filter((att) => att.creator_id === user.id || user.role === "ADMIN");
   if (!legacy && attachments.length !== names.length) return c.json({ error: "Attachment not found" }, 404);
   if (!legacy && deletableAttachments.length !== attachments.length) return c.json({ error: "Permission denied" }, 403);
+  const attachmentIds = deletableAttachments.map((attachment) => attachment.id);
+  await revokePublicAttachments(c.env, attachmentIds);
   const { results: deleted } = await c.env.DB.prepare(
     "DELETE FROM attachment WHERE id IN (SELECT value FROM json_each(?)) RETURNING reference, storage_type",
-  ).bind(JSON.stringify(deletableAttachments.map((att) => att.id))).all<Pick<AttachmentRow, "reference" | "storage_type">>();
+  ).bind(JSON.stringify(attachmentIds)).all<Pick<AttachmentRow, "reference" | "storage_type">>();
   const keys = deleted.filter((attachment) => attachment.storage_type === "R2" && attachment.reference).map((attachment) => attachment.reference);
   if (keys.length) c.executionCtx.waitUntil(deleteBucketKeys(c.env.BUCKET, keys));
 

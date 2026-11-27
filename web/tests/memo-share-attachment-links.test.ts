@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { withShareAttachmentLinks } from "@/hooks/useMemoShareQueries";
 import type { Attachment } from "@/types/proto/api/attachment_service_pb";
+import { type AttachmentWithPublicUrl, getAttachmentThumbnailUrl, getAttachmentUrl } from "@/utils/attachment";
 
 vi.mock("@/connect", () => ({ memoServiceClient: {} }));
 
@@ -19,5 +20,16 @@ describe("shared attachment filename URLs", () => {
     const attachment = { externalLink: "https://cdn.example.com/photo.png?version=123" } as Attachment;
 
     expect(withShareAttachmentLinks([attachment], "test-token")[0]).toBe(attachment);
+  });
+
+  it("uses the share route for a managed attachment with a public URL", () => {
+    const attachment: AttachmentWithPublicUrl = {
+      ...({ name: "attachments/test-uid", filename: "photo.png", type: "image/png" } as Attachment),
+      publicUrl: "https://media.example.com/photo.png",
+    };
+    const [shared] = withShareAttachmentLinks([attachment], "test-token");
+    const managedUrl = `${window.location.origin}/file/attachments/test-uid/photo.png`;
+    expect(getAttachmentUrl(shared)).toBe(`${managedUrl}?share_token=test-token`);
+    expect(getAttachmentThumbnailUrl(shared)).toBe(`${managedUrl}?share_token=test-token&thumbnail=true`);
   });
 });

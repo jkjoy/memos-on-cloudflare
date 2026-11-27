@@ -1,19 +1,34 @@
 import { Attachment, MotionMediaFamily, MotionMediaRole } from "@/types/proto/api/attachment_service_pb";
 
-export const getAttachmentUrl = (attachment: Attachment) => {
-  if (attachment.externalLink) {
-    return attachment.externalLink;
-  }
+/** REST metadata for publicly readable managed attachments. */
+export type AttachmentWithPublicUrl = Attachment & { readonly publicUrl?: string };
 
-  return `${window.location.origin}/file/${attachment.name}/${encodeURIComponent(attachment.filename)}`;
+export const getManagedAttachmentUrl = (attachment: Attachment) =>
+  `${window.location.origin}/file/${attachment.name}/${encodeURIComponent(attachment.filename)}`;
+
+const getPublicAttachmentUrl = (attachment: AttachmentWithPublicUrl, imageOnly = false): string | undefined => {
+  if (attachment.externalLink || !attachment.publicUrl) return undefined;
+  const type = attachment.type.split(";")[0].trim().toLowerCase();
+  const isRasterImage = /^image\/(?:avif|gif|jpeg|png|webp)$/.test(type);
+  if (!isRasterImage && (imageOnly || !/^(?:audio|video)\//.test(type) || isMidiFile(type))) return undefined;
+  try {
+    const url = new URL(attachment.publicUrl);
+    if (url.protocol === "https:" && !url.username && !url.password) return url.href;
+  } catch {
+    return undefined;
+  }
 };
+
+export const getAttachmentUrl = (attachment: AttachmentWithPublicUrl) =>
+  attachment.externalLink || getPublicAttachmentUrl(attachment) || getManagedAttachmentUrl(attachment);
 
 /**
  * Downloads an attachment's original file (never the thumbnail) with the session's
  * credentials. Rejects when the server refuses it.
  */
 export const fetchAttachmentFile = async (attachment: Attachment, signal?: AbortSignal): Promise<Response> => {
-  const response = await fetch(getAttachmentUrl(attachment), { signal, credentials: "same-origin" });
+  const source = attachment.externalLink || getManagedAttachmentUrl(attachment);
+  const response = await fetch(source, { signal, credentials: "same-origin" });
   if (!response.ok) throw new Error(`Failed to download ${attachment.filename} (${response.status})`);
   return response;
 };
@@ -31,13 +46,13 @@ const withShareTokenParam = (externalLink: string | undefined, key: string): str
   return url.toString();
 };
 
-export const getAttachmentThumbnailUrl = (attachment: Attachment) => {
+export const getAttachmentThumbnailUrl = (attachment: AttachmentWithPublicUrl) => {
   const shareUrl = withShareTokenParam(attachment.externalLink, "thumbnail");
   if (shareUrl) {
     return shareUrl;
   }
 
-  return `${window.location.origin}/file/${attachment.name}/${encodeURIComponent(attachment.filename)}?thumbnail=true`;
+  return getPublicAttachmentUrl(attachment, true) ?? `${getManagedAttachmentUrl(attachment)}?thumbnail=true`;
 };
 
 export const getAttachmentMotionClipUrl = (attachment: Attachment) => {
@@ -46,7 +61,7 @@ export const getAttachmentMotionClipUrl = (attachment: Attachment) => {
     return shareUrl;
   }
 
-  return `${window.location.origin}/file/${attachment.name}/${encodeURIComponent(attachment.filename)}?motion=true`;
+  return `${getManagedAttachmentUrl(attachment)}?motion=true`;
 };
 
 export const getAttachmentType = (attachment: Attachment) => {

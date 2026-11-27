@@ -8,6 +8,7 @@ import {
   type MessageInitShape,
   toJson,
 } from "@bufbuild/protobuf";
+import { isReflectMessage, type ReflectMessage, reflect } from "@bufbuild/protobuf/reflect";
 import { BinaryWriter } from "@bufbuild/protobuf/wire";
 import { Code, ConnectError, type ContextValues, createContextValues, type Interceptor, type Transport } from "@connectrpc/connect";
 import { runUnaryCall } from "@connectrpc/connect/protocol";
@@ -53,6 +54,37 @@ function encodeErrorInfo(detail: JsonObject) {
     }
   }
   return writer.finish();
+}
+
+function isJsonObject(value: JsonValue | undefined): value is JsonObject {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function preserveAttachmentPublicUrls(message: ReflectMessage, json: JsonValue) {
+  if (!isJsonObject(json)) return;
+  if (message.desc.typeName === "memos.api.Attachment") {
+    if (typeof json.publicUrl === "string") {
+      Object.defineProperty(message.message, "publicUrl", { value: json.publicUrl, enumerable: true });
+    }
+    return;
+  }
+
+  for (const field of message.fields) {
+    if (!field.message || !message.isSet(field)) continue;
+    const value = json[field.jsonName] ?? json[field.name];
+    if (field.fieldKind === "message" && value !== undefined) {
+      preserveAttachmentPublicUrls(message.get(field), value);
+    } else if (field.fieldKind === "list" && Array.isArray(value)) {
+      for (const [index, item] of message.get(field).entries()) {
+        if (isReflectMessage(item)) preserveAttachmentPublicUrls(item, value[index]);
+      }
+    } else if (field.fieldKind === "map" && isJsonObject(value)) {
+      for (const [key, item] of message.get(field)) {
+        const rawItem = value[String(key)];
+        if (isReflectMessage(item) && rawItem !== undefined) preserveAttachmentPublicUrls(item, rawItem);
+      }
+    }
+  }
 }
 
 export function createRestTransport(interceptors: Interceptor[] = []): Transport {
@@ -148,13 +180,15 @@ export function createRestTransport(interceptors: Interceptor[] = []): Transport
             throw error;
           }
           const result: JsonValue = response.status === 204 ? {} : await response.json();
+          const message = fromJson(method.output, result, { ignoreUnknownFields: true });
+          preserveAttachmentPublicUrls(reflect(method.output, message), result);
           return {
             stream: false,
             service: method.parent,
             method,
             header: response.headers,
             trailer: new Headers(),
-            message: fromJson(method.output, result, { ignoreUnknownFields: true }),
+            message,
           };
         },
       });

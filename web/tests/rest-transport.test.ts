@@ -4,6 +4,7 @@ import { createRestTransport } from "@/api/transport";
 import { AttachmentService } from "@/types/proto/api/attachment_service_pb";
 import { AuthService } from "@/types/proto/api/auth_service_pb";
 import { MemoService, Visibility } from "@/types/proto/api/memo_service_pb";
+import type { AttachmentWithPublicUrl } from "@/utils/attachment";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -45,5 +46,28 @@ describe("official REST transport", () => {
 
     await expect(client.getCurrentUser({})).rejects.toMatchObject({ code: Code.Unauthenticated, rawMessage: "invalid session" });
     expect(fetch).toHaveBeenCalledWith(new URL("/api/auth/me", window.location.origin), expect.objectContaining({ method: "GET" }));
+  });
+
+  it("keeps the REST public URL on attachment messages at each response depth", async () => {
+    const publicUrl = "https://media.example.com/photo.png";
+    const attachment = { name: "attachments/photo", type: "image/png", publicUrl };
+    const fetch = vi
+      .fn()
+      .mockImplementationOnce(async () => Response.json(attachment))
+      .mockImplementationOnce(async () => Response.json({ memos: [{ name: "memos/note", publicUrl, attachments: [attachment] }] }))
+      .mockImplementationOnce(async () => Response.json({ uploadId: "upload", attachment }));
+    vi.stubGlobal("fetch", fetch);
+    const transport = createRestTransport();
+    const attachments = createClient(AttachmentService, transport);
+    const memos = createClient(MemoService, transport);
+
+    const direct: AttachmentWithPublicUrl = await attachments.getAttachment({ name: attachment.name });
+    expect(direct.publicUrl).toBe(publicUrl);
+    expect(Object.getOwnPropertyDescriptor(direct, "publicUrl")?.writable).toBe(false);
+    const list = await memos.listMemos({});
+    expect(list.memos[0]).not.toHaveProperty("publicUrl");
+    expect(list.memos[0].attachments[0]).toHaveProperty("publicUrl", publicUrl);
+    const upload = await attachments.uploadAttachment({ upload: { case: "uploadId", value: "upload" }, finishWrite: true });
+    expect(upload.attachment).toHaveProperty("publicUrl", publicUrl);
   });
 });

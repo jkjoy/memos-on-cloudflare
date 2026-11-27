@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Attachment } from "@/types/proto/api/attachment_service_pb";
-import { getAttachmentMotionClipUrl, getAttachmentThumbnailUrl, getAttachmentUrl } from "@/utils/attachment";
+import {
+  type AttachmentWithPublicUrl,
+  fetchAttachmentFile,
+  getAttachmentMotionClipUrl,
+  getAttachmentThumbnailUrl,
+  getAttachmentUrl,
+} from "@/utils/attachment";
 
 const origin = window.location.origin;
 
@@ -9,6 +15,51 @@ const baseAttachment = {
   filename: "photo.png",
   type: "image/png",
 } as Attachment;
+
+describe("Cloudflare public attachment URLs", () => {
+  const publicUrl = "https://media.example.com/public/photo.png";
+  const managedUrl = `${origin}/file/attachments/test-uid/photo.png`;
+  const publicImage: AttachmentWithPublicUrl = { ...baseAttachment, publicUrl };
+
+  it("uses the public image for the source and thumbnail and keeps the motion clip on the instance", () => {
+    expect(getAttachmentUrl(publicImage)).toBe(publicUrl);
+    expect(getAttachmentThumbnailUrl(publicImage)).toBe(publicUrl);
+    expect(getAttachmentMotionClipUrl(publicImage)).toBe(`${managedUrl}?motion=true`);
+  });
+
+  it.each(["audio/mpeg", "video/mp4"])("uses the public %s original", (type) => {
+    const attachment = { ...publicImage, type };
+    expect(getAttachmentUrl(attachment)).toBe(publicUrl);
+    expect(getAttachmentThumbnailUrl(attachment)).toBe(`${managedUrl}?thumbnail=true`);
+  });
+
+  it.each(["image/svg+xml", "text/html", "application/pdf"])("uses the managed URL for %s", (type) => {
+    const attachment = { ...publicImage, type };
+    expect(getAttachmentUrl(attachment)).toBe(managedUrl);
+    expect(getAttachmentThumbnailUrl(attachment)).toBe(`${managedUrl}?thumbnail=true`);
+  });
+
+  it.each([
+    "/relative.png",
+    "http://media.example.com/photo.png",
+    "https://user:password@media.example.com/photo.png",
+  ])("requires a credential-free HTTPS URL for %s", (unexpectedUrl) => {
+    const attachment = { ...publicImage, publicUrl: unexpectedUrl };
+    expect(getAttachmentUrl(attachment)).toBe(managedUrl);
+    expect(getAttachmentThumbnailUrl(attachment)).toBe(`${managedUrl}?thumbnail=true`);
+  });
+
+  it("reads the managed original on the instance for JavaScript consumers", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("attachment"));
+    try {
+      const response = await fetchAttachmentFile(publicImage);
+      expect(await response.text()).toBe("attachment");
+      expect(fetch).toHaveBeenCalledWith(managedUrl, expect.objectContaining({ credentials: "same-origin" }));
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+});
 
 describe("attachment filename URL paths", () => {
   const builders = [

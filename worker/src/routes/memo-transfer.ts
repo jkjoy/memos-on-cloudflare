@@ -8,6 +8,7 @@ import { findUserById } from "../db/user";
 import { checkMemoQuota, checkUploadQuota } from "../db/usage";
 import type { AttachmentRow } from "./attachments";
 import { parseMemoPayload } from "./memos";
+import { findPublicAttachmentIds, revokePublicAttachments } from "../public-attachments";
 
 type TransferApp = { Bindings: Env; Variables: { user: UserPayload } };
 export const memoImportRoutes = new Hono<TransferApp>();
@@ -268,6 +269,14 @@ async function applyArchive(env: Env, archive: Archive, user: UserPayload, exist
         `INSERT INTO memo (content, visibility, row_status, pinned, payload, space_id, created_ts, updated_ts, uid, creator_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(...fields, nextUid, user.id);
+      if (replace && (visibility !== "PUBLIC" || record.state !== "NORMAL")) {
+        const ids = await findPublicAttachmentIds(env,
+          `SELECT attachment.id FROM public_attachment JOIN attachment ON attachment.id = public_attachment.attachment_id
+           WHERE attachment.memo_id = ?`,
+          replace.id,
+        );
+        await revokePublicAttachments(env, ids);
+      }
       await DB.batch([write, ...attachments]);
       resolved.set(record.uid, nextUid);
       written.push(record);

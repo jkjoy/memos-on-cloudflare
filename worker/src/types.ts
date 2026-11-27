@@ -2,6 +2,8 @@ export interface Env {
   ASSETS: Fetcher;
   DB: D1Database;
   BUCKET: R2Bucket;
+  PUBLIC_BUCKET?: R2Bucket;
+  R2_PUBLIC_URL?: string;
   AI: Ai;
   JWT_SECRET: string;
   INSTANCE_NAME: string;

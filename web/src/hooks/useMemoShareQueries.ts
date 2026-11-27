@@ -11,7 +11,7 @@ import {
   ListMemoSharesRequestSchema,
   MemoShareSchema,
 } from "@/types/proto/api/memo_service_pb";
-import { getAttachmentUrl } from "@/utils/attachment";
+import { getManagedAttachmentUrl } from "@/utils/attachment";
 
 // Query keys factory for share-related cache management.
 export const memoShareKeys = {
@@ -97,6 +97,6 @@ export function getShareToken(share: MemoShare): string {
 export function withShareAttachmentLinks(attachments: Attachment[], token: string): Attachment[] {
   return attachments.map((a) => {
     if (a.externalLink) return a;
-    return { ...a, externalLink: `${getAttachmentUrl(a)}?share_token=${encodeURIComponent(token)}` };
+    return { ...a, externalLink: `${getManagedAttachmentUrl(a)}?share_token=${encodeURIComponent(token)}` };
   });
 }

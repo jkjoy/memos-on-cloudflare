@@ -1,6 +1,7 @@
 import { Hono, type Context } from "hono";
 import { authRequired } from "../middleware/auth";
 import type { Env, UserPayload } from "../types";
+import { findPublicAttachmentIds, revokePublicAttachments } from "../public-attachments";
 
 type SpaceEnv = { Bindings: Env; Variables: { user: UserPayload } };
 type SpaceContext = Context<SpaceEnv>;
@@ -117,6 +118,12 @@ spaceRoutes.delete("/:uid", async (c) => {
   if (!space) return c.json({ error: "Space not found" }, 404);
   if (space.role !== "ADMIN") return c.json({ error: "Space administrator required" }, 403);
   const db = c.env.DB;
+  const ids = await findPublicAttachmentIds(c.env,
+    `SELECT attachment.id FROM public_attachment JOIN attachment ON attachment.id = public_attachment.attachment_id
+     JOIN memo ON memo.id = attachment.memo_id WHERE memo.space_id = ?`,
+    space.id,
+  );
+  await revokePublicAttachments(c.env, ids);
   const [objects, deleted] = await db.batch<{ reference: string }>([
     db.prepare(`SELECT a.reference FROM attachment a JOIN memo m ON m.id = a.memo_id
       WHERE m.space_id = ? AND a.storage_type = 'R2' AND a.reference != ''`).bind(space.id),

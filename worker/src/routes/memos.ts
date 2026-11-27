@@ -11,6 +11,7 @@ import * as settingDB from "../db/setting";
 import { createErrorBody } from "../error";
 import { buildMemoFilterWhere, MemoFilterError } from "../filter/memo-filter";
 import { deliverMemoWebhookEvent, getWebhookActor, type MemoWebhookEventType } from "../webhook";
+import { addPublicAttachmentUrls, findPublicAttachmentIds, revokePublicAttachments } from "../public-attachments";
 import { deleteBucketKeys, formatAttachment, type AttachmentRow } from "./attachments";
 
 type MemoApp = { Bindings: Env; Variables: { user: UserPayload } };
@@ -551,14 +552,23 @@ async function checkMemoAttachmentRemoval(db: D1Database, memo: memoDB.MemoRow, 
   return !foreign;
 }
 
-async function setMemoAttachments(db: D1Database, memoId: number, user: UserPayload, attachmentIds: number[]) {
-  await db.batch([
-    db.prepare(
+async function setMemoAttachments(env: Env, memoId: number, user: UserPayload, attachmentIds: number[]) {
+  const retained = JSON.stringify(attachmentIds);
+  const admin = user.role === "ADMIN" ? 1 : 0;
+  const removed = await findPublicAttachmentIds(env,
+    `SELECT attachment.id FROM public_attachment JOIN attachment ON attachment.id = public_attachment.attachment_id
+     WHERE attachment.memo_id = ? AND attachment.id NOT IN (SELECT value FROM json_each(?))
+       AND (? OR attachment.creator_id = ?)`,
+    memoId, retained, admin, user.id,
+  );
+  await revokePublicAttachments(env, removed);
+  await env.DB.batch([
+    env.DB.prepare(
       "UPDATE attachment SET memo_id = NULL WHERE memo_id = ? AND id NOT IN (SELECT value FROM json_each(?)) AND (? OR creator_id = ?)",
-    ).bind(memoId, JSON.stringify(attachmentIds), user.role === "ADMIN" ? 1 : 0, user.id),
-    db.prepare(
+    ).bind(memoId, retained, admin, user.id),
+    env.DB.prepare(
       "UPDATE attachment SET memo_id = ? WHERE id IN (SELECT value FROM json_each(?)) AND (memo_id IS NULL OR memo_id = ?)"
-    ).bind(memoId, JSON.stringify(attachmentIds), memoId),
+    ).bind(memoId, retained, memoId),
   ]);
 }
 
@@ -664,7 +674,7 @@ async function createMemo(c: MemoContext, legacyParent?: string) {
   });
 
   if (attachmentIds.length > 0) {
-    await setMemoAttachments(c.env.DB, memo.id, user, attachmentIds);
+    await setMemoAttachments(c.env, memo.id, user, attachmentIds);
   }
   if (relations.length > 0) await relationDB.setRelations(c.env.DB, memo.id, relations);
 
@@ -755,9 +765,17 @@ memoRoutes.get("/", authOptional, async (c) => {
   const nextPageToken = offset + pageSize < total ? btoa(String(offset + pageSize)) : "";
 
   const usernameMap = await resolveCreatorUsernames(c.env.DB, memos);
+  const enriched = await enrichMemos(c.env.DB, memos, usernameMap, user, legacy);
+  if (!legacy) {
+    const attachments = await addPublicAttachmentUrls(c.env, enriched.flatMap((memo) => memo.attachments), c.executionCtx);
+    const byName = new Map(attachments.map((attachment) => [attachment.name, attachment]));
+    for (const memo of enriched) {
+      memo.attachments = memo.attachments.map((attachment) => byName.get(attachment.name) ?? attachment);
+    }
+  }
 
   return c.json({
-    memos: await enrichMemos(c.env.DB, memos, usernameMap, user, legacy),
+    memos: enriched,
     nextPageToken,
     ...(legacy ? { totalSize: total } : {}),
   });
@@ -780,7 +798,10 @@ memoRoutes.get("/:id", authOptional, async (c) => {
   }
 
   const creatorUser = await c.env.DB.prepare("SELECT username FROM user WHERE id = ?").bind(memo.creator_id).first<{ username: string }>();
-  return c.json(await enrichMemo(c.env.DB, memo, creatorUser?.username, user, c.req.path.startsWith("/api/v1/")));
+  const legacy = c.req.path.startsWith("/api/v1/");
+  const enriched = await enrichMemo(c.env.DB, memo, creatorUser?.username, user, legacy);
+  if (!legacy) enriched.attachments = await addPublicAttachmentUrls(c.env, enriched.attachments, c.executionCtx);
+  return c.json(enriched);
 });
 
 // Update memo
@@ -884,11 +905,19 @@ memoRoutes.patch("/:id", authRequired, async (c) => {
     updateData.updated_ts = Math.floor(timestamp / 1000);
   }
 
+  if ((updateData.visibility !== undefined && updateData.visibility !== "PUBLIC") || updateData.row_status === "ARCHIVED") {
+    const mirrors = await findPublicAttachmentIds(c.env,
+      `SELECT attachment.id FROM public_attachment JOIN attachment ON attachment.id = public_attachment.attachment_id
+       WHERE attachment.memo_id = ?`,
+      memo.id,
+    );
+    await revokePublicAttachments(c.env, mirrors);
+  }
   const updated = await memoDB.updateMemo(c.env.DB, memo.id, updateData);
   if (!updated) {
     return c.json({ error: "Update failed" }, 500);
   }
-  if (attachmentIds !== undefined) await setMemoAttachments(c.env.DB, memo.id, user, attachmentIds);
+  if (attachmentIds !== undefined) await setMemoAttachments(c.env, memo.id, user, attachmentIds);
   if (relations !== undefined) await relationDB.setRelations(c.env.DB, memo.id, relations);
 
   const creatorName = updated.creator_id === user.id ? user.username : (await c.env.DB.prepare("SELECT username FROM user WHERE id = ?").bind(updated.creator_id).first<{ username: string }>())?.username;
@@ -914,7 +943,7 @@ memoRoutes.delete("/:id", authRequired, async (c) => {
   const creatorName = memo.creator_id === user.id ? user.username : (await c.env.DB.prepare("SELECT username FROM user WHERE id = ?").bind(memo.creator_id).first<{ username: string }>())?.username;
   const denied = await memoDB.getMemoReadDeniedStatus(c.env.DB, memo, user);
   const deletedMemo = denied ? null : await enrichMemo(c.env.DB, memo, creatorName, user, c.req.path.startsWith("/api/v1/"));
-  const attachmentKeys = await memoDB.deleteMemo(c.env.DB, memo.id);
+  const attachmentKeys = await memoDB.deleteMemo(c.env, memo.id);
   if (attachmentKeys.length) c.executionCtx.waitUntil(deleteBucketKeys(c.env.BUCKET, attachmentKeys));
   if (deletedMemo) enqueueMemoWebhook(c, "memo.deleted", memo.creator_id, deletedMemo, user);
   return c.json({});
@@ -1094,8 +1123,9 @@ memoRoutes.get("/:id/attachments", authOptional, async (c) => {
     return c.json({ error: getMemoReadErrorMessage(deniedStatus) }, deniedStatus);
   }
 
-  const attachments = await getMemoAttachments(c.env.DB, memo.id, memo.uid, c.req.path.startsWith("/api/v1/"));
-  return c.json({ attachments });
+  const legacy = c.req.path.startsWith("/api/v1/");
+  const attachments = await getMemoAttachments(c.env.DB, memo.id, memo.uid, legacy);
+  return c.json({ attachments: legacy ? attachments : await addPublicAttachmentUrls(c.env, attachments, c.executionCtx) });
 });
 
 memoRoutes.patch("/:id/attachments", authRequired, async (c) => {
@@ -1114,7 +1144,7 @@ memoRoutes.patch("/:id/attachments", authRequired, async (c) => {
   if (!(await checkMemoAttachmentRemoval(c.env.DB, memo, user, attachmentIds))) {
     return c.json({ error: "Cannot remove another user's attachment" }, 403);
   }
-  await setMemoAttachments(c.env.DB, memo.id, user, attachmentIds);
+  await setMemoAttachments(c.env, memo.id, user, attachmentIds);
 
   return c.json({});
 });

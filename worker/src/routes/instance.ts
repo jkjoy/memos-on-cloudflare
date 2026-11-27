@@ -6,6 +6,7 @@ import * as userDB from "../db/user";
 import { formatUser } from "./users";
 import { getAppVersion } from "../version";
 import { isEmailAddress, sameSMTPConnection, sendSmtpTest, type EmailSettings } from "../smtp";
+import { findPublicAttachmentIds, revokePublicAttachments } from "../public-attachments";
 
 type InstApp = { Bindings: Env; Variables: { user: UserPayload } };
 
@@ -326,6 +327,16 @@ instanceRoutes.patch("/settings/:key", authRequired, async (c) => {
       }
     }
     value = JSON.stringify(incoming);
+  }
+  if (c.env.PUBLIC_BUCKET && (key === "ACCESS" || key === "GENERAL")) {
+    const settings = JSON.parse(value);
+    const deniesPublicAccess = key === "ACCESS"
+      ? settings?.accessMode === 1 || settings?.accessMode === "INSTANCE_ACCESS_MODE_PRIVATE"
+      : Boolean(settings?.disallowPublicAccess) && !(await settingDB.getInstanceSetting(c.env.DB, "ACCESS"));
+    if (deniesPublicAccess) {
+      const ids = await findPublicAttachmentIds(c.env, "SELECT attachment_id AS id FROM public_attachment");
+      await revokePublicAttachments(c.env, ids);
+    }
   }
   await settingDB.setSystemSetting(c.env.DB, name, value, body.description);
   if (legacy) return c.json({ name, value });
