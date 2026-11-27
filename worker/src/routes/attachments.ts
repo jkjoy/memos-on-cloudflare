@@ -5,7 +5,6 @@ import type { Env, UserPayload } from "../types";
 import { authOptional, authRequired } from "../middleware/auth";
 import * as settingDB from "../db/setting";
 import { createErrorBody } from "../error";
-import { deleteCachedKeys } from "../cache";
 import * as memoDB from "../db/memo";
 import { buildAttachmentFilterWhere, MemoFilterError } from "../filter/memo-filter";
 import { detectAndroidMotionPhoto } from "../motion-photo";
@@ -328,7 +327,6 @@ async function finishUpload(c: AttachmentContext, upload: UploadRow) {
   const cleanup = stagedChunkKeys(upload);
   if (spec.replace) cleanup.push(spec.replace.reference);
   if (cleanup.length) c.executionCtx.waitUntil(deleteBucketKeys(BUCKET, cleanup));
-  await deleteCachedKeys(c.env.CACHE, ["instance:stats"]);
   return uploadResponse(c, upload, attachment);
 }
 
@@ -525,7 +523,6 @@ attachmentRoutes.post("/", authRequired, async (c) => {
     return c.json({ error: "Attachment already exists" }, 409);
   }
 
-  await deleteCachedKeys(c.env.CACHE, ["instance:stats"]);
   const legacy = c.req.path.startsWith("/api/v1/");
   return c.json(formatAttachment((await findAttachmentByToken(c.env.DB, uid))!, undefined, legacy), legacy ? 201 : 200);
 });
@@ -639,7 +636,6 @@ attachmentRoutes.delete("/:id", authRequired, async (c) => {
   const deleted = await c.env.DB.prepare("DELETE FROM attachment WHERE id = ? RETURNING reference, storage_type")
     .bind(att.id).first<Pick<AttachmentRow, "reference" | "storage_type">>();
   if (deleted?.reference && deleted.storage_type === "R2") c.executionCtx.waitUntil(c.env.BUCKET.delete(deleted.reference));
-  await deleteCachedKeys(c.env.CACHE, ["instance:stats"]);
   return c.json({});
 });
 
@@ -663,6 +659,5 @@ attachmentRoutes.post("/:action", authRequired, async (c) => {
   const keys = deleted.filter((attachment) => attachment.storage_type === "R2" && attachment.reference).map((attachment) => attachment.reference);
   if (keys.length) c.executionCtx.waitUntil(deleteBucketKeys(c.env.BUCKET, keys));
 
-  await deleteCachedKeys(c.env.CACHE, ["instance:stats"]);
   return c.json({});
 });

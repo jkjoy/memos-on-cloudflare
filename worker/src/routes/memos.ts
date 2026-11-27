@@ -9,7 +9,6 @@ import * as reactionDB from "../db/reaction";
 import * as shareDB from "../db/share";
 import * as settingDB from "../db/setting";
 import { createErrorBody } from "../error";
-import { deleteCachedKeys, getCachedJson, putCachedJson, sha256Hex } from "../cache";
 import { buildMemoFilterWhere, MemoFilterError } from "../filter/memo-filter";
 import { deliverMemoWebhookEvent, getWebhookActor, type MemoWebhookEventType } from "../webhook";
 import { deleteBucketKeys, formatAttachment, type AttachmentRow } from "./attachments";
@@ -427,19 +426,6 @@ async function enrichMemos(db: D1Database, memos: memoDB.MemoRow[], creatorUsern
   }));
 }
 
-async function invalidateMemoDerivedCaches(cache: KVNamespace | undefined, usernames: Array<string | undefined>) {
-  const keys = ["user:stats:all", "user:stats:all:public", "instance:stats"];
-  for (const username of usernames) {
-    if (username) {
-      keys.push(`user:stats:${username}`);
-      keys.push(`user:stats:${username}:public`);
-      keys.push(`user:stats:${username}:authenticated`);
-      keys.push(`user:stats:${username}:owner`);
-    }
-  }
-  await deleteCachedKeys(cache, keys);
-}
-
 function enqueueMemoWebhook(
   c: MemoContext,
   eventType: MemoWebhookEventType,
@@ -471,13 +457,7 @@ function getAttachmentReference(value: unknown): string {
   return "";
 }
 
-async function getLinkMetadata(env: Env, url: string, includeUrl = false): Promise<LinkMetadata> {
-  const cacheKey = `link-metadata:${await sha256Hex(url)}`;
-  const cached = await getCachedJson<LinkMetadata>(env.CACHE, cacheKey);
-  if (cached) {
-    return includeUrl ? { ...cached, url } : cached;
-  }
-
+async function getLinkMetadata(url: string): Promise<LinkMetadata> {
   let metadata: LinkMetadata;
   try {
     const resp = await fetch(url, {
@@ -499,8 +479,7 @@ async function getLinkMetadata(env: Env, url: string, includeUrl = false): Promi
     metadata = { title: "", description: "", image: "" };
   }
 
-  await putCachedJson(env.CACHE, cacheKey, metadata, 60 * 60 * 24 * 14);
-  return includeUrl ? { ...metadata, url } : metadata;
+  return { ...metadata, url };
 }
 
 async function resolveAttachmentIds(db: D1Database, user: UserPayload, references: unknown[], memo?: memoDB.MemoRow) {
@@ -708,7 +687,6 @@ async function createMemo(c: MemoContext, legacyParent?: string) {
     }
   }
 
-  await invalidateMemoDerivedCaches(c.env.CACHE, [user.username]);
   const enrichedMemo = await enrichMemo(c.env.DB, memo, user.username, user, legacy);
   enqueueMemoWebhook(c, "memo.created", memo.creator_id, enrichedMemo, user);
   return c.json(enrichedMemo, legacy ? 201 : 200);
@@ -914,7 +892,6 @@ memoRoutes.patch("/:id", authRequired, async (c) => {
   if (relations !== undefined) await relationDB.setRelations(c.env.DB, memo.id, relations);
 
   const creatorName = updated.creator_id === user.id ? user.username : (await c.env.DB.prepare("SELECT username FROM user WHERE id = ?").bind(updated.creator_id).first<{ username: string }>())?.username;
-  await invalidateMemoDerivedCaches(c.env.CACHE, [creatorName]);
   const enrichedMemo = await enrichMemo(c.env.DB, updated, creatorName, user, c.req.path.startsWith("/api/v1/"));
   enqueueMemoWebhook(c, "memo.updated", updated.creator_id, enrichedMemo, user);
   return c.json(enrichedMemo);
@@ -939,7 +916,6 @@ memoRoutes.delete("/:id", authRequired, async (c) => {
   const deletedMemo = denied ? null : await enrichMemo(c.env.DB, memo, creatorName, user, c.req.path.startsWith("/api/v1/"));
   const attachmentKeys = await memoDB.deleteMemo(c.env.DB, memo.id);
   if (attachmentKeys.length) c.executionCtx.waitUntil(deleteBucketKeys(c.env.BUCKET, attachmentKeys));
-  await invalidateMemoDerivedCaches(c.env.CACHE, [creatorName]);
   if (deletedMemo) enqueueMemoWebhook(c, "memo.deleted", memo.creator_id, deletedMemo, user);
   return c.json({});
 });
@@ -1171,7 +1147,7 @@ memoRoutes.get("/-/linkMetadata", authOptional, async (c) => {
   const url = normalizeLinkMetadataUrl(c.req.query("url"));
   if (!url) return c.json({ error: "URL required" }, 400);
 
-  return c.json(await getLinkMetadata(c.env, url, true));
+  return c.json(await getLinkMetadata(url));
 });
 
 memoRoutes.post("/-/linkMetadata:batchGet", authOptional, async (c) => {
@@ -1183,7 +1159,7 @@ memoRoutes.post("/-/linkMetadata:batchGet", authOptional, async (c) => {
   const linkMetadata = await Promise.all(
     urls.map((url) => {
       const normalizedUrl = normalizeLinkMetadataUrl(url);
-      return normalizedUrl ? getLinkMetadata(c.env, normalizedUrl, true) : emptyLinkMetadata(url);
+      return normalizedUrl ? getLinkMetadata(normalizedUrl) : emptyLinkMetadata(url);
     }),
   );
 

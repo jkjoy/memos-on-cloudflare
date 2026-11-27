@@ -11,7 +11,6 @@ import { generatePAT, hashPAT } from "../auth/pat";
 import { exchangeOAuthCode } from "../auth/oauth";
 import { createErrorBody } from "../error";
 import { buildIdentityProviderName, extractIdentityProviderUid } from "../idp";
-import { deleteCachedKeys, getCachedJson, putCachedJson } from "../cache";
 import { generateWebhookSigningSecret, getWebhookSecretValidationError, getWebhookUrlValidationError, normalizeWebhookUrl } from "../webhook";
 import { buildMemoFilterWhere, MemoFilterError } from "../filter/memo-filter";
 import { memoViewRoutes } from "./shortcuts";
@@ -87,30 +86,12 @@ function formatPersonalAccessToken(username: string, token: {
   };
 }
 
-const USER_STATS_CACHE_SCOPES = ["public", "authenticated", "owner"] as const;
-
-function getUserStatsCacheKeys(username: string) {
-  return [
-    `user:stats:${username}`,
-    ...USER_STATS_CACHE_SCOPES.map((scope) => `user:stats:${username}:${scope}`),
-  ];
-}
-
-function getUserStatsVisibilityScope(targetUserId: number, currentUser: UserPayload | undefined) {
-  if (currentUser?.id === targetUserId) {
-    return "owner";
-  }
-  return currentUser ? "authenticated" : "public";
-}
-
 function appendStatsVisibilityFilter(conditions: string[], targetUserId: number, currentUser: UserPayload | undefined) {
-  const scope = getUserStatsVisibilityScope(targetUserId, currentUser);
-  if (scope === "public") {
+  if (!currentUser) {
     conditions.push("visibility = 'PUBLIC'");
-  } else if (scope === "authenticated") {
+  } else if (currentUser.id !== targetUserId) {
     conditions.push("visibility IN ('PUBLIC', 'PROTECTED')");
   }
-  return scope;
 }
 
 // List users
@@ -261,12 +242,7 @@ userRoutes.get("/:username/stats", authOptional, async (c) => {
 
   const currentUser = c.get("user");
   const conditions = ["creator_id = ?", "row_status = 'NORMAL'"];
-  const scope = appendStatsVisibilityFilter(conditions, user.id, currentUser);
-  const cacheKey = `user:stats:${username}:${scope}`;
-  const cached = scope === "owner" ? undefined : await getCachedJson(c.env.CACHE, cacheKey);
-  if (cached) {
-    return c.json(cached);
-  }
+  appendStatsVisibilityFilter(conditions, user.id, currentUser);
 
   const { results: memos } = await c.env.DB.prepare(
     `SELECT created_ts, updated_ts, payload, pinned FROM memo WHERE ${conditions.join(" AND ")}`
@@ -300,9 +276,6 @@ userRoutes.get("/:username/stats", authOptional, async (c) => {
     memoUpdatedTimestamps: memos.map((m) => ({ seconds: m.updated_ts, nanos: 0 })),
   };
 
-  if (scope !== "owner") {
-    await putCachedJson(c.env.CACHE, cacheKey, response, 60);
-  }
   return c.json(response);
 });
 
@@ -316,11 +289,6 @@ userRoutes.get("/:action", authOptional, async (c) => {
     return getOfficialStats(c, action.slice(0, -":getStats".length), false);
   }
   if (action === "stats") {
-    const cached = await getCachedJson(c.env.CACHE, "user:stats:all:public");
-    if (cached) {
-      return c.json(cached);
-    }
-
     const users = await userDB.listUsers(c.env.DB, { rowStatus: "NORMAL" });
     const { results: memos } = await c.env.DB.prepare(
       "SELECT creator_id, payload FROM memo WHERE row_status = 'NORMAL' AND visibility = 'PUBLIC'"
@@ -349,7 +317,6 @@ userRoutes.get("/:action", authOptional, async (c) => {
       };
     });
     const response = { stats };
-    await putCachedJson(c.env.CACHE, "user:stats:all:public", response, 60);
     return c.json(response);
   }
 
@@ -409,7 +376,6 @@ userRoutes.post("/", authOptional, async (c) => {
     ? await userDB.createInitialAdmin(c.env.DB, username, passwordHash, email, nickname)
     : await userDB.createUser(c.env.DB, { username, passwordHash, role, email, nickname });
   if (!user) return c.json({ error: "An initial administrator already exists. Retry the request." }, 409);
-  await deleteCachedKeys(c.env.CACHE, ["instance:profile", "user:stats:all", "user:stats:all:public"]);
 
   return c.json(formatUser(user, { includeEmail: true, legacy }), legacy ? 201 : 200);
 });
@@ -499,13 +465,6 @@ userRoutes.patch("/:username", authRequired, async (c) => {
     const keep = Number(claims?.sub) === user.id ? claims?.tid ?? "" : "";
     await c.env.DB.prepare("DELETE FROM auth_session WHERE user_id = ? AND token_id <> ?").bind(user.id, keep).run();
   }
-  await deleteCachedKeys(c.env.CACHE, [
-    "instance:profile",
-    "user:stats:all",
-    "user:stats:all:public",
-    ...getUserStatsCacheKeys(user.username),
-    ...getUserStatsCacheKeys(updated.username),
-  ]);
 
   return c.json(formatUser(updated, { includeEmail: true, legacy }));
 });
@@ -547,7 +506,6 @@ userRoutes.delete("/:username", authRequired, async (c) => {
   }
 
   await userDB.deleteUser(c.env.DB, user.id);
-  await deleteCachedKeys(c.env.CACHE, ["instance:profile", "user:stats:all", "user:stats:all:public", ...getUserStatsCacheKeys(user.username)]);
   return c.json({});
 });
 

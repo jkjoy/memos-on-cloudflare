@@ -6,7 +6,6 @@ import { getAppVersion } from "../version";
 import { getMemoByUid, getMemoReadDeniedStatus, type MemoRow } from "../db/memo";
 import { findUserById } from "../db/user";
 import { checkMemoQuota, checkUploadQuota } from "../db/usage";
-import { deleteCachedKeys } from "../cache";
 import type { AttachmentRow } from "./attachments";
 import { parseMemoPayload } from "./memos";
 
@@ -305,10 +304,6 @@ async function applyArchive(env: Env, archive: Archive, user: UserPayload, exist
         .bind(related.id, target, user.id).run();
     }
   }
-  if (written.length) await deleteCachedKeys(env.CACHE, [
-    "user:stats:all", "user:stats:all:public",
-    ...["", ":public", ":authenticated", ":owner"].map((scope) => `user:stats:${user.username}${scope}`),
-  ]);
   return report;
 }
 

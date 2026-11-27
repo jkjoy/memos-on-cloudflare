@@ -5,7 +5,6 @@ import * as settingDB from "../db/setting";
 import * as userDB from "../db/user";
 import { formatUser } from "./users";
 import { getAppVersion } from "../version";
-import { deleteCachedKeys, getCachedJson, putCachedJson } from "../cache";
 import { isEmailAddress, sameSMTPConnection, sendSmtpTest, type EmailSettings } from "../smtp";
 
 type InstApp = { Bindings: Env; Variables: { user: UserPayload } };
@@ -116,11 +115,6 @@ instanceRoutes.get("/profile", authOptional, async (c) => {
       admin: admin ? formatUser(admin, { includeEmail: currentUser.role === "ADMIN", legacy: false }) : undefined,
     });
   }
-  const cached = await getCachedJson(c.env.CACHE, "instance:profile");
-  if (cached) {
-    return c.json(cached);
-  }
-
   const userCount = await userDB.countUsers(c.env.DB);
   const generalSetting = await settingDB.getInstanceSetting(c.env.DB, "GENERAL");
   let profile = {};
@@ -163,7 +157,6 @@ instanceRoutes.get("/profile", authOptional, async (c) => {
     ...profile,
   };
 
-  await putCachedJson(c.env.CACHE, "instance:profile", response, 600);
   return c.json(response);
 });
 
@@ -174,11 +167,6 @@ instanceRoutes.get("/settings", authRequired, async (c) => {
     return c.json({ error: "Admin only" }, 403);
   }
 
-  const cached = await getCachedJson(c.env.CACHE, "instance:settings");
-  if (cached) {
-    return c.json(cached);
-  }
-
   const settings = await settingDB.listSystemSettings(c.env.DB);
   const response = {
     settings: settings.map((setting) => ({
@@ -187,7 +175,6 @@ instanceRoutes.get("/settings", authRequired, async (c) => {
     })),
   };
 
-  await putCachedJson(c.env.CACHE, "instance:settings", response, 300);
   return c.json(response);
 });
 
@@ -210,23 +197,14 @@ instanceRoutes.get("/settings/:key", authOptional, async (c) => {
     return c.json({ error: "Admin only" }, 403);
   }
 
-  const cacheKey = key === "AI" ? `instance:setting:${name}:${isAdmin ? "admin" : "public"}` : `instance:setting:${name}`;
-  const cached = await getCachedJson(c.env.CACHE, cacheKey);
-  if (cached) {
-    return c.json(cached);
-  }
-
   const setting = await settingDB.getInstanceSetting(c.env.DB, name);
   if (!setting) {
-    const response = { name, value: "{}" };
-    await putCachedJson(c.env.CACHE, cacheKey, response, 300);
-    return c.json(response);
+    return c.json({ name, value: "{}" });
   }
   const response = {
     name: setting.name,
     value: PUBLIC_INSTANCE_SETTING_KEYS.has(key) && !isAdmin ? sanitizePublicInstanceSettingValue(key, setting.value) : setting.value,
   };
-  await putCachedJson(c.env.CACHE, cacheKey, response, 300);
   return c.json(response);
 });
 
@@ -350,15 +328,6 @@ instanceRoutes.patch("/settings/:key", authRequired, async (c) => {
     value = JSON.stringify(incoming);
   }
   await settingDB.setSystemSetting(c.env.DB, name, value, body.description);
-  const settingCacheKeys =
-    key === "AI"
-      ? [`instance:setting:${name}:admin`, `instance:setting:${name}:public`]
-      : [`instance:setting:${name}`];
-  await deleteCachedKeys(c.env.CACHE, [
-    "instance:profile",
-    "instance:settings",
-    ...settingCacheKeys,
-  ]);
   if (legacy) return c.json({ name, value });
   return c.json(formatInstanceSetting(name, key, JSON.parse(value), true));
 });
@@ -367,13 +336,6 @@ instanceRoutes.get("/stats", authRequired, async (c) => {
   const currentUser = c.get("user");
   if (currentUser.role !== "ADMIN") {
     return c.json({ error: "Admin only" }, 403);
-  }
-
-  const cached = await getCachedJson(c.env.CACHE, "instance:stats");
-  if (cached) {
-    const stats = cached as { database: { driver: string; sizeBytes: number }; localStorageBytes: number; generatedTime: { seconds: number } };
-    if (c.req.path.startsWith("/api/v1/")) return c.json(stats);
-    return c.json(formatInstanceStats(stats));
   }
 
   const storageRow = await c.env.DB.prepare("SELECT COALESCE(SUM(size), 0) AS total FROM attachment").first<{ total: number }>();
@@ -404,7 +366,6 @@ instanceRoutes.get("/stats", authRequired, async (c) => {
     },
   };
 
-  await putCachedJson(c.env.CACHE, "instance:stats", response, 60);
   if (c.req.path.startsWith("/api/v1/")) return c.json(response);
   return c.json(formatInstanceStats(response));
 });
