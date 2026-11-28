@@ -20,7 +20,7 @@ import { listUserSpaceInvitations, spaceRoutes } from "./routes/spaces";
 
 const app = new Hono<{ Bindings: Env }>();
 
-app.use("/api/*", cors({ exposeHeaders: ["X-Memos-Runtime"] }));
+app.use("/api/*", cors({ exposeHeaders: ["X-Memos-Runtime", "X-Memos-App-Version"] }));
 app.use("/api/*", async (c, next) => {
   await next();
   if (c.req.path.startsWith("/api/v1/") || c.req.path === "/api/sse") return;

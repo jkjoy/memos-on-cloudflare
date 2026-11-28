@@ -1,4 +1,5 @@
 import { create } from "@bufbuild/protobuf";
+import type { CallOptions } from "@connectrpc/connect";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
@@ -68,6 +69,25 @@ describe("instance ACCESS React Query integration", () => {
     clients.getInstanceProfile.mockReset().mockResolvedValue(create(InstanceProfileSchema, { accessMode: InstanceAccessMode.PRIVATE }));
     clients.getInstanceSetting.mockReset().mockResolvedValue(buildAccessSetting(InstanceAccessMode.PRIVATE));
     clients.updateInstanceSetting.mockReset().mockResolvedValue(buildAccessSetting(InstanceAccessMode.PUBLIC));
+  });
+
+  it("keeps the runtime and build version headers alongside the API profile", async () => {
+    clients.getInstanceProfile.mockImplementation(async (_request: unknown, options: CallOptions) => {
+      options.onHeader?.(new Headers({ "X-Memos-Runtime": "cloudflare", "X-Memos-App-Version": "v1.1.0" }));
+      return create(InstanceProfileSchema, { version: "26.11.2" });
+    });
+    const queryClient = createQueryClient();
+    const { result } = renderHook(useInstance, {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={queryClient}>
+          <InstanceProvider>{children}</InstanceProvider>
+        </QueryClientProvider>
+      ),
+    });
+
+    await act(() => result.current.initialize());
+
+    expect(result.current).toMatchObject({ isCloudflare: true, appVersion: "v1.1.0", profile: { version: "26.11.2" } });
   });
 
   it("updates the exact ACCESS cache from the mutation response without refetching", async () => {

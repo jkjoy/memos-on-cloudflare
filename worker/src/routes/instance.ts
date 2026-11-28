@@ -4,7 +4,7 @@ import { authOptional, authRequired } from "../middleware/auth";
 import * as settingDB from "../db/setting";
 import * as userDB from "../db/user";
 import { formatUser } from "./users";
-import { getAppVersion } from "../version";
+import { getAppVersion, MEMOS_API_VERSION } from "../version";
 import { isEmailAddress, sameSMTPConnection, sendSmtpTest, type EmailSettings } from "../smtp";
 import { findPublicAttachmentIds, revokePublicAttachments } from "../public-attachments";
 
@@ -101,6 +101,7 @@ function formatInstanceSetting(name: string, key: string, value: Record<string, 
 
 // Get instance profile
 instanceRoutes.get("/profile", authOptional, async (c) => {
+  c.header("X-Memos-App-Version", getAppVersion(c.env));
   if (!c.req.path.startsWith("/api/v1/")) {
     const currentUser = c.get("user");
     const [userCount, accessMode, admin] = await Promise.all([
@@ -109,7 +110,7 @@ instanceRoutes.get("/profile", authOptional, async (c) => {
       currentUser ? c.env.DB.prepare("SELECT * FROM user WHERE role = 'ADMIN' ORDER BY id LIMIT 1").first<userDB.UserRow>() : null,
     ]);
     return c.json({
-      version: getAppVersion(c.env),
+      version: MEMOS_API_VERSION,
       instanceUrl: new URL(c.req.url).origin,
       accessMode,
       needsSetup: userCount === 0,
@@ -152,10 +153,10 @@ instanceRoutes.get("/profile", authOptional, async (c) => {
   }
 
   const response = {
-    version: getAppVersion(c.env),
     mode: "prod",
     admin,
     ...profile,
+    version: MEMOS_API_VERSION,
   };
 
   return c.json(response);

@@ -47,7 +47,7 @@ const SectionLabel = ({ children }: { children: React.ReactNode }) => <h2 classN
 
 const About = () => {
   const t = useTranslate();
-  const { profile, generalSetting, isCloudflare } = useInstance();
+  const { profile, generalSetting, isCloudflare, appVersion } = useInstance();
 
   const customProfile = generalSetting.customProfile;
   const instanceTitle = customProfile?.title || DEFAULT_TITLE;
@@ -55,7 +55,7 @@ const About = () => {
 
   const releaseTag = isCloudflare ? undefined : getReleaseTag(profile.version);
   const releaseUrl = isCloudflare ? `${CLOUDFLARE_PROJECT_URL}/releases` : releaseTag ? `${GITHUB_RELEASE_URL_PREFIX}${releaseTag}` : "";
-  const versionLabel = releaseTag ?? profile.version;
+  const versionLabel = isCloudflare ? (appVersion ?? profile.version) : (releaseTag ?? profile.version);
   // The version chip is the one place for build identity: a release links to its
   // tag, and a development build such as 26.10.18-dev.3bea6df links to its commit.
   const commitUrl = isCommitSha(profile.commit) ? `${GITHUB_COMMIT_URL_PREFIX}${profile.commit}` : "";
@@ -92,9 +92,9 @@ const About = () => {
           <header className="min-w-0 @min-[52rem]:border-e @min-[52rem]:border-mu-line @min-[52rem]:pe-8 @min-[52rem]:pt-7">
             <div className="space-y-3">
               <MemosLogo as="h1" size="hero" />
-              {(profile.version || profile.demo) && (
+              {(versionLabel || profile.demo) && (
                 <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-                  {profile.version && (
+                  {versionLabel && (
                     <Chip href={versionUrl || undefined}>
                       <span className="mu-visually-hidden">{t("common.version")} </span>
                       {versionLabel}

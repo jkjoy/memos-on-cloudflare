@@ -30,6 +30,7 @@ const buildInstanceSettingName = (key: InstanceSetting_Key): string => {
 interface InstanceState {
   profile: InstanceProfile;
   isCloudflare: boolean;
+  appVersion?: string;
   settings: InstanceSetting[];
   /** Instance profile has settled, while non-routing settings may still be loading. */
   isProfileInitialized: boolean;
@@ -114,12 +115,14 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
     setState((prev) => ({ ...prev, isLoading: true }));
 
     let isCloudflare = false;
+    let appVersion: string | undefined;
     const profileRequest = instanceServiceClient
       .getInstanceProfile(
         {},
         {
           onHeader: (headers) => {
             isCloudflare = headers.get("X-Memos-Runtime") === "cloudflare";
+            appVersion = headers.get("X-Memos-App-Version")?.trim() || undefined;
           },
         },
       )
@@ -132,6 +135,7 @@ export function InstanceProvider({ children }: { children: ReactNode }) {
           ...prev,
           profile,
           isCloudflare,
+          appVersion,
           isProfileInitialized: true,
           profileLoaded: true,
         }));

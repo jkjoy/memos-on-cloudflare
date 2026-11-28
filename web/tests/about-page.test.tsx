@@ -4,6 +4,7 @@ import About from "@/pages/About";
 
 const mockInstance = {
   isCloudflare: false,
+  appVersion: undefined as string | undefined,
   profile: {
     version: "0.25.0",
     commit: "0123456789abcdef0123456789abcdef01234567",
@@ -34,6 +35,7 @@ const renderAbout = () => render(<About />);
 describe("<About>", () => {
   beforeEach(() => {
     mockInstance.isCloudflare = false;
+    mockInstance.appVersion = undefined;
     mockInstance.profile = {
       version: "0.25.0",
       commit: "0123456789abcdef0123456789abcdef01234567",
@@ -92,7 +94,8 @@ describe("<About>", () => {
 
   it("links Cloudflare build versions to the fork's release history", () => {
     mockInstance.isCloudflare = true;
-    mockInstance.profile.version = "v1.1.0";
+    mockInstance.appVersion = "v1.1.0";
+    mockInstance.profile.version = "26.11.2";
 
     renderAbout();
 
@@ -103,6 +106,18 @@ describe("<About>", () => {
     expect(screen.getByRole("link", { name: /about\.github-repository/ })).toHaveAttribute(
       "href",
       "https://github.com/jkjoy/memos-on-cloudflare",
+    );
+  });
+
+  it("shows the profile version when a Cloudflare server omits its build version", () => {
+    mockInstance.isCloudflare = true;
+    mockInstance.profile.version = "1.1.0";
+
+    renderAbout();
+
+    expect(screen.getByRole("link", { name: /Version\s*1\.1\.0/ })).toHaveAttribute(
+      "href",
+      "https://github.com/jkjoy/memos-on-cloudflare/releases",
     );
   });
 
