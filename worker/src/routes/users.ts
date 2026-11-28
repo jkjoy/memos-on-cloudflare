@@ -15,7 +15,7 @@ import { generateWebhookSigningSecret, getWebhookSecretValidationError, getWebho
 import { buildMemoFilterWhere, MemoFilterError } from "../filter/memo-filter";
 import { memoViewRoutes } from "./shortcuts";
 import { memoImportRoutes } from "./memo-transfer";
-import { isEmailAddress } from "../smtp";
+import { isEmailAddress } from "../email";
 import { verifyRefreshToken } from "../auth/jwt";
 import { countUserMemos, getUserLimits, sumUserStorage } from "../db/usage";
 

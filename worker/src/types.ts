@@ -5,6 +5,7 @@ export interface Env {
   PUBLIC_BUCKET?: R2Bucket;
   R2_PUBLIC_URL?: string;
   AI: Ai;
+  EMAIL?: SendEmail;
   JWT_SECRET: string;
   INSTANCE_NAME: string;
   APP_VERSION: string;

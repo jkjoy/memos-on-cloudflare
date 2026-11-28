@@ -5,7 +5,7 @@
 前端基于 [Memos 26.11.2](https://github.com/usememos/memos/releases/tag/26.11.2)，使用该版本的官方 REST 路径及 Protobuf JSON 数据格式。已有客户端仍可使用 `/api/v1/*`。
 
 Worker 的实例配置通过 API 写入 D1。原版基于服务器配置目录的声明式管理（plan/apply）在 Cloudflare 运行时不可用。
-ZIP 导入上限为 24 MiB，解压上限为 48 MiB。附件缩略图请求返回原图。SMTP 测试支持端口 465 的隐式 TLS 和端口 587 的 STARTTLS。
+ZIP 导入上限为 24 MiB，解压上限为 48 MiB。附件缩略图请求返回原图。
 
 ## 技术栈
 
@@ -89,6 +89,14 @@ npm run deploy
 
 部署完成后，访问 Workers 分配的域名，首次访问会进入管理员注册页面。
 
+## 邮件通知
+
+部署配置包含 Cloudflare 原生 `EMAIL` 发信绑定。要为评论和 `@提及` 启用邮件通知，在 Cloudflare 的 **Email Service → Email Sending** 中接入使用 Cloudflare DNS 的发件域名。Workers 免费计划只能向账户中已验证的收件地址发信，向其他收件地址发信需要 Workers Paid。 [Cloudflare 配置步骤](https://developers.cloudflare.com/email-service/get-started/send-emails/)
+
+在 Memos 管理员的个人资料中填写收件邮箱，再到「设置 → 通知」填写该域名下的发件地址。点击「发送测试邮件」验证配置，之后可启用并保存。邮件发送到用户个人资料中填写的邮箱。
+
+从旧版本升级时，可保留原来的发件人名称和回复地址。发件地址需属于已接入 Cloudflare Email Sending 的域名。
+
 ## GitHub Actions 自动部署
 
 推送到 `main` 分支会自动触发部署。需要在 GitHub 仓库 Settings → Secrets and variables → Actions 中添加：
@@ -117,6 +125,7 @@ npm run dev:web
 浏览器访问 `http://localhost:3001`。
 
 本地开发时在仓库根目录的 `.dev.vars` 中配置 `JWT_SECRET`。
+默认情况下，`wrangler dev` 在控制台记录模拟发信结果。 [Cloudflare 本地发信测试](https://developers.cloudflare.com/email-service/observability/local-development/sending/)
 
 ## 项目结构
 

@@ -1,4 +1,5 @@
 import { Hono, type Context } from "hono";
+import { extractMentionUsernames } from "../../../web/src/lib/memo-syntax";
 import { checkMemoQuota } from "../db/usage";
 import { findUserById } from "../db/user";
 import type { Env, UserPayload } from "../types";
@@ -8,6 +9,7 @@ import * as relationDB from "../db/relation";
 import * as reactionDB from "../db/reaction";
 import * as shareDB from "../db/share";
 import * as settingDB from "../db/setting";
+import { sendNotificationEmails } from "../email";
 import { createErrorBody } from "../error";
 import { buildMemoFilterWhere, MemoFilterError } from "../filter/memo-filter";
 import { deliverMemoWebhookEvent, getWebhookActor, type MemoWebhookEventType } from "../webhook";
@@ -445,6 +447,81 @@ function enqueueMemoWebhook(
   );
 }
 
+function enqueueMemoNotifications(c: MemoContext, memo: memoDB.MemoRow, notifyComment: boolean, previousContent?: string) {
+  if (!notifyComment && (!memo.content.includes("@") || memo.content === previousContent)) return;
+  const origin = new URL(c.req.url).origin;
+  const senderId = c.get("user").id;
+  c.executionCtx.waitUntil(
+    deliverMemoNotifications(c.env, origin, memo, senderId, notifyComment, previousContent).catch(() => {
+      console.error("Failed to deliver memo notifications");
+    }),
+  );
+}
+
+async function deliverMemoNotifications(
+  env: Env,
+  origin: string,
+  savedMemo: memoDB.MemoRow,
+  senderId: number,
+  notifyComment: boolean,
+  previousContent?: string,
+) {
+  const db = env.DB;
+  const memo = await memoDB.getMemoById(db, savedMemo.id);
+  if (!memo || memo.row_status !== "NORMAL") return;
+  const parentName = JSON.parse(memo.payload || "{}").parent;
+  const parentMemo = parentName ? await memoDB.getMemoByToken(db, parentName) : null;
+  if (parentName && !parentMemo) return;
+
+  const previousMentions = new Set(extractMentionUsernames(previousContent ?? ""));
+  let mentions = extractMentionUsernames(savedMemo.content).filter((name) => !previousMentions.has(name));
+  if (mentions.length && memo.content !== savedMemo.content) {
+    const currentMentions = new Set(extractMentionUsernames(memo.content));
+    mentions = mentions.filter((name) => currentMentions.has(name));
+  }
+  const commentRecipientId = notifyComment && parentMemo?.creator_id !== senderId ? parentMemo?.creator_id : undefined;
+  if (!commentRecipientId && mentions.length === 0) return;
+
+  const { results: candidates } = await db.prepare(
+    `SELECT id, username, role, row_status FROM user
+     WHERE row_status = 'NORMAL' AND id <> ?
+       AND (id = ? OR username IN (SELECT value FROM json_each(?)))`,
+  ).bind(senderId, commentRecipientId ?? null, JSON.stringify(mentions)).all<{
+    id: number; username: string; role: string; row_status: string;
+  }>();
+
+  const recipients = await Promise.all(candidates.map(async (candidate) => {
+    const viewer = { ...candidate, status: candidate.row_status };
+    if (await memoDB.getMemoReadDeniedStatus(db, memo, viewer)) return null;
+    if (parentMemo && await memoDB.getMemoReadDeniedStatus(db, parentMemo, viewer)) return null;
+    return candidate.id;
+  }));
+  const commentRecipients = recipients.filter((id): id is number => id !== null && id === commentRecipientId);
+  const mentionRecipients = recipients.filter((id): id is number => id !== null && id !== commentRecipientId);
+  const target = parentMemo ?? memo;
+  const link = new URL(`/memos/${encodeURIComponent(target.uid)}`, origin);
+  const payload = {
+    memo: `memos/${memo.uid}`,
+    memoSnippet: memoSnippet(memo.content),
+    ...(parentMemo && {
+      relatedMemo: `memos/${parentMemo.uid}`,
+      relatedMemoSnippet: memoSnippet(parentMemo.content),
+    }),
+  };
+  const groups = [
+    { type: "MEMO_COMMENT", recipients: commentRecipients, subject: "New comment on your memo" },
+    { type: "MEMO_MENTION", recipients: mentionRecipients, subject: "You were mentioned in Memos" },
+  ];
+  await Promise.all(groups.map(async ({ type, recipients, subject }) => {
+    if (!recipients.length) return;
+    await db.prepare(
+      `INSERT INTO inbox (sender_id, receiver_id, status, message)
+       SELECT ?, value, 'UNREAD', ? FROM json_each(?)`,
+    ).bind(senderId, JSON.stringify({ type, ...payload }), JSON.stringify(recipients)).run();
+    await sendNotificationEmails(env, recipients, { subject, text: `${subject}.\n\nOpen in Memos: ${link}` });
+  }));
+}
+
 function getAttachmentReference(value: unknown): string {
   if (typeof value === "string") {
     return value;
@@ -678,26 +755,8 @@ async function createMemo(c: MemoContext, legacyParent?: string) {
   }
   if (relations.length > 0) await relationDB.setRelations(c.env.DB, memo.id, relations);
 
-  if (parentMemo && parentMemo.creator_id !== user.id) {
-    const parentCreator = await c.env.DB.prepare("SELECT id, username, role, row_status FROM user WHERE id = ?")
-      .bind(parentMemo.creator_id).first<{ id: number; username: string; role: string; row_status: string }>();
-    if (parentCreator?.row_status === "NORMAL" && !(await memoDB.getMemoReadDeniedStatus(
-      c.env.DB, memo, { ...parentCreator, status: parentCreator.row_status },
-    ))) {
-      const message = JSON.stringify({
-        type: "MEMO_COMMENT",
-        memo: `memos/${memo.uid}`,
-        relatedMemo: `memos/${parentMemo.uid}`,
-        memoSnippet: memoSnippet(memo.content),
-        relatedMemoSnippet: memoSnippet(parentMemo.content),
-      });
-      c.executionCtx.waitUntil(c.env.DB.prepare(
-        "INSERT INTO inbox (sender_id, receiver_id, status, message) VALUES (?, ?, 'UNREAD', ?)",
-      ).bind(user.id, parentMemo.creator_id, message).run());
-    }
-  }
-
   const enrichedMemo = await enrichMemo(c.env.DB, memo, user.username, user, legacy);
+  enqueueMemoNotifications(c, memo, parentMemo !== null && parentMemo.creator_id !== user.id);
   enqueueMemoWebhook(c, "memo.created", memo.creator_id, enrichedMemo, user);
   return c.json(enrichedMemo, legacy ? 201 : 200);
 }
@@ -923,6 +982,7 @@ memoRoutes.patch("/:id", authRequired, async (c) => {
   const creatorName = updated.creator_id === user.id ? user.username : (await c.env.DB.prepare("SELECT username FROM user WHERE id = ?").bind(updated.creator_id).first<{ username: string }>())?.username;
   const legacy = c.req.path.startsWith("/api/v1/");
   const enrichedMemo = await enrichMemo(c.env.DB, updated, creatorName, user, legacy);
+  enqueueMemoNotifications(c, updated, false, memo.content);
   enqueueMemoWebhook(c, "memo.updated", updated.creator_id, enrichedMemo, user);
   if (!legacy && updateData.visibility === "PUBLIC" && updated.row_status === "NORMAL") {
     const attachments = await addPublicAttachmentUrls(c.env, enrichedMemo.attachments, c.executionCtx);

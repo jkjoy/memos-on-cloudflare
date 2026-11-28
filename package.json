@@ -11,6 +11,7 @@
     "db:migrate:remote": "wrangler d1 migrations apply cfmemos-db --remote"
   },
   "dependencies": {
+    "@usememos/editor": "26.11.6",
     "bcryptjs": "^2.4.3",
     "fflate": "0.8.2",
     "hono": "^4.12.18",

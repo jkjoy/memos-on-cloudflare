@@ -35,7 +35,7 @@ const dynamicKeyParts: Record<string, readonly string[]> = {
   "live-update.${}": ["connected", "connecting", "disconnected"],
   "memo.${}": ["layout-auto", "layout-columns", "layout-list"],
   "memo.${}-description": ["layout-auto", "layout-columns", "layout-list"],
-  "setting.notification.requirement-${}": ["gmail", "optional", "recommended", "required"],
+  "setting.notification.requirement-${}": ["optional", "required"],
   "space.icon.${}": ["emoji", "icons"],
 };
 

@@ -29,3 +29,6 @@ bucket_name = "cfmemos"
 
 [ai]
 binding = "AI"
+
+[[send_email]]
+name = "EMAIL"

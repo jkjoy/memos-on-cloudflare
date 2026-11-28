@@ -5,7 +5,7 @@ import * as settingDB from "../db/setting";
 import * as userDB from "../db/user";
 import { formatUser } from "./users";
 import { getAppVersion, MEMOS_API_VERSION } from "../version";
-import { isEmailAddress, sameSMTPConnection, sendSmtpTest, type EmailSettings } from "../smtp";
+import { getEmailSettingsError, isEmailAddress, normalizeEmailSettings, sendEmail } from "../email";
 import { findPublicAttachmentIds, revokePublicAttachments } from "../public-attachments";
 
 type InstApp = { Bindings: Env; Variables: { user: UserPayload } };
@@ -79,10 +79,7 @@ function formatInstanceSetting(name: string, key: string, value: Record<string, 
     }));
     if (!isAdmin && value.transcription) publicValue.transcription = { providerId: value.transcription.providerId };
   }
-  if (key === "NOTIFICATION" && value.email) {
-    const { apiKey, smtpPassword, ...email } = value.email;
-    publicValue.email = email;
-  }
+  if (key === "NOTIFICATION" && value.email) publicValue.email = normalizeEmailSettings(value.email);
   if (key === "STORAGE") {
     if (value.s3Config) {
       const { accessKeySecret, ...s3Config } = value.s3Config;
@@ -97,6 +94,15 @@ function formatInstanceSetting(name: string, key: string, value: Record<string, 
     }
   }
   return { name, [INSTANCE_SETTING_FIELDS[key]]: publicValue };
+}
+
+function formatLegacyNotificationSetting(value: string) {
+  try {
+    const settings = JSON.parse(value);
+    return JSON.stringify(settings?.email ? { ...settings, email: normalizeEmailSettings(settings.email) } : settings ?? {});
+  } catch {
+    return "{}";
+  }
 }
 
 // Get instance profile
@@ -174,6 +180,7 @@ instanceRoutes.get("/settings", authRequired, async (c) => {
     settings: settings.map((setting) => ({
       ...setting,
       name: settingDB.normalizeInstanceSettingName(setting.name),
+      ...(getInstanceSettingKey(setting.name) === "NOTIFICATION" ? { value: formatLegacyNotificationSetting(setting.value) } : {}),
     })),
   };
 
@@ -205,7 +212,8 @@ instanceRoutes.get("/settings/:key", authOptional, async (c) => {
   }
   const response = {
     name: setting.name,
-    value: PUBLIC_INSTANCE_SETTING_KEYS.has(key) && !isAdmin ? sanitizePublicInstanceSettingValue(key, setting.value) : setting.value,
+    value: key === "NOTIFICATION" ? formatLegacyNotificationSetting(setting.value)
+      : PUBLIC_INSTANCE_SETTING_KEYS.has(key) && !isAdmin ? sanitizePublicInstanceSettingValue(key, setting.value) : setting.value,
   };
   return c.json(response);
 });
@@ -235,51 +243,23 @@ instanceRoutes.post("/settings/notification:testEmail", authRequired, async (c) 
     return c.json({ error: "Admin only" }, 403);
   }
 
-  const body = await c.req.json<{ email?: EmailSettings; recipientEmail?: string }>();
-  const stored = await settingDB.getInstanceSetting(c.env.DB, "NOTIFICATION");
-  const storedEmail: EmailSettings = stored ? JSON.parse(stored.value).email || {} : {};
-  const email = body.email ?? storedEmail;
-  const recipientEmail = body.recipientEmail?.trim() || (await userDB.findUserById(c.env.DB, currentUser.id))?.email.trim();
+  const body = await c.req.json<{ email?: unknown; recipientEmail?: unknown }>();
+  const stored = body.email == null ? await settingDB.getInstanceSetting(c.env.DB, "NOTIFICATION") : null;
+  const email = normalizeEmailSettings(body.email ?? (stored ? JSON.parse(stored.value)?.email : undefined));
+  const requestedRecipient = typeof body.recipientEmail === "string" ? body.recipientEmail.trim() : "";
+  const recipientEmail = requestedRecipient || (await userDB.findUserById(c.env.DB, currentUser.id))?.email.trim();
   if (!recipientEmail || !isEmailAddress(recipientEmail)) return c.json({ error: "A valid recipient email is required" }, 400);
-  if (email.smtpHost || (body.email && !email.apiKey && !storedEmail.apiKey)) {
-    if (body.email && !email.smtpPassword && storedEmail.smtpPassword) {
-      if (!sameSMTPConnection(email, storedEmail)) {
-        return c.json({ error: "SMTP password is required when the server, port, username, or encryption changes" }, 400);
-      }
-      email.smtpPassword = storedEmail.smtpPassword;
-    }
-    try {
-      await sendSmtpTest(email, recipientEmail);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "SMTP connection failed";
-      return c.json({ error: message }, error instanceof TypeError ? 400 : 502);
-    }
-    return c.json({});
-  }
-
-  const apiKey = email.apiKey || storedEmail.apiKey;
-  const fromEmail = email.fromEmail || storedEmail.fromEmail;
-  const fromName = email.fromName || storedEmail.fromName;
-  if (!apiKey || !fromEmail) return c.json({ error: "SMTP settings or Resend credentials are required" }, 400);
-  const from = fromName ? `${fromName} <${fromEmail}>` : fromEmail;
-
-  const res = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      from,
-      to: [recipientEmail],
+  const validationError = getEmailSettingsError(email, true);
+  if (validationError) return c.json({ error: validationError }, 400);
+  if (!c.env.EMAIL) return c.json({ error: "Cloudflare Email Sending binding EMAIL is not configured" }, 503);
+  try {
+    await sendEmail(c.env.EMAIL, email, recipientEmail, {
       subject: "Test email from Memos",
-      html: "<p>This is a test email sent from your Memos instance to verify the email configuration.</p>",
-    }),
-  });
-
-  if (!res.ok) {
-    const err = await res.text();
-    return c.json({ error: `Resend API error: ${err}` }, 502);
+      text: "This is a test email from your Memos instance.",
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "The provider could not send the email";
+    return c.json({ error: `Cloudflare Email Sending: ${message}` }, 502);
   }
 
   return c.json({});
@@ -310,15 +290,6 @@ instanceRoutes.patch("/settings/:key", authRequired, async (c) => {
         apiKey: provider.apiKey || existing.providers?.find((item: any) => item.id === provider.id)?.apiKey,
       }));
     }
-    if (key === "NOTIFICATION" && incoming.email) {
-      if (!incoming.email.smtpPassword && existing.email?.smtpPassword && incoming.email.smtpHost) {
-        if (!sameSMTPConnection(incoming.email, existing.email)) {
-          return c.json({ error: "SMTP password is required when the server, port, username, or encryption changes" }, 400);
-        }
-        incoming.email.smtpPassword = existing.email.smtpPassword;
-      }
-      incoming.email.apiKey ||= existing.email?.apiKey;
-    }
     if (key === "STORAGE") {
       if (incoming.s3Config) incoming.s3Config.accessKeySecret ||= existing.s3Config?.accessKeySecret;
       for (const storage of incoming.storages ?? []) {
@@ -328,6 +299,24 @@ instanceRoutes.patch("/settings/:key", authRequired, async (c) => {
       }
     }
     value = JSON.stringify(incoming);
+  }
+  if (key === "NOTIFICATION") {
+    let notification;
+    try {
+      notification = JSON.parse(value);
+    } catch {
+      return c.json({ error: "Invalid notification setting" }, 400);
+    }
+    if (!notification || typeof notification !== "object" || Array.isArray(notification)) {
+      return c.json({ error: "Invalid notification setting" }, 400);
+    }
+    if (notification.email != null) {
+      const email = normalizeEmailSettings(notification.email);
+      const validationError = getEmailSettingsError(email);
+      if (validationError) return c.json({ error: validationError }, 400);
+      notification.email = email;
+    }
+    value = JSON.stringify(notification);
   }
   if (c.env.PUBLIC_BUCKET && (key === "ACCESS" || key === "GENERAL")) {
     const settings = JSON.parse(value);
